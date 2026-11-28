@@ -46,6 +46,20 @@ class InstantTest(unittest.TestCase):
                 problems = instant_problems(value, expect_commit=COMMIT)
                 self.assertTrue(any(reason in p for p in problems), problems)
 
+    def test_delivery_failures_or_full_queue_are_not_ready(self):
+        def with_delivery(counters, queue=None):
+            value = report()
+            delivery = value["capture"]["stages"]["delivery"]
+            delivery["status"] = "measured"
+            delivery["counters"].update(counters)
+            if queue is not None:
+                delivery["queue"] = queue
+            return value
+        self.assertEqual(instant_problems(with_delivery({"accepted": 40})), [])
+        self.assertIn("unconfirmed=1", instant_problems(with_delivery({"unconfirmed": 1}))[0])
+        self.assertIn("full", instant_problems(with_delivery({}, {"depth": 256, "capacity": 256,
+                                                                  "high_water": 256}))[0])
+
     def test_backend_only_ignores_receiver_state(self):
         self.assertEqual(instant_problems(report(state="receiver_down", supervisor="backoff"),
                                           expect_commit=COMMIT, backend_only=True), [])

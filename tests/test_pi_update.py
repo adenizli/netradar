@@ -36,11 +36,24 @@ case "$1" in
     echo active > "$FAKE/active" ;;
 esac
 """
+# util-linux flock(1) on an inherited fd (macOS has none); same semantics as the real one.
+FAKE_FLOCK = f"""#!{sys.executable}
+import fcntl, sys
+args = sys.argv[1:]
+fd = int([a for a in args if a.isdigit()][-1])
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if "-n" in args else 0))
+except OSError:
+    sys.exit(1)
+"""
 FAKE_CURL = """#!/bin/bash
 [ "$(cat "$FAKE/health")" = ok ]
 """
 FAKE_PYTHON = """#!/bin/bash
 echo "$*" >> "$FAKE/pip.log"
+if [ "$1" = -m ] && [ "$2" = venv ]; then
+  mkdir -p "$3/bin" && cp "$0" "$3/bin/python" && exit 0
+fi
 case "$*" in
   *compileall*|*verify_fixtures*|*netradar.pipeline*) exit "$(cat "$FAKE/validate_rc")" ;;
 esac
@@ -90,6 +103,9 @@ class UpdaterFixture(unittest.TestCase):
         self.write(self.dev, "netradar/app.py", "VERSION = 1\n")
         self.write(self.dev, "docs/NOTES.md", "notes\n")
         self.write(self.dev, "requirements-dev.txt", "numpy\n")
+        # Mandatory validation inputs (the fake Python "runs" them).
+        self.write(self.dev, "tools/verify_fixtures.py", "print('OK')\n")
+        self.write(self.dev, "fixtures/synthetic_adsb_2msps.cu8", "iq\n")
         self.commit_and_push("initial")
         self.git(self.tmp, "clone", "--quiet", str(self.origin), str(self.pi))
         (self.fake / "running").write_text(self.git(self.pi, "rev-parse", "HEAD") + "\n")
@@ -97,6 +113,7 @@ class UpdaterFixture(unittest.TestCase):
         bin_dir = self.fake / "bin"
         _executable(bin_dir / "systemctl", FAKE_SYSTEMCTL)
         _executable(bin_dir / "curl", FAKE_CURL)
+        _executable(bin_dir / "flock", FAKE_FLOCK)
         _executable(self.pi / ".venv" / "bin" / "python", FAKE_PYTHON)
         _executable(bin_dir / "fake_ready", FAKE_READY)
         self.fake_ready = str(bin_dir / "fake_ready")
@@ -388,6 +405,80 @@ class ProductionPolicyTest(UpdaterFixture):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertEqual(self.pi_head(), docs)
         self.assertEqual(self.history()[-1]["result"], "rolled_back")
+
+    def venv_marker(self, where: Path) -> str | None:
+        marker = where / "MARKER"
+        return marker.read_text().strip() if marker.exists() else None
+
+    def test_failed_candidate_dependencies_never_touch_the_live_venv(self):
+        (self.pi / ".venv" / "MARKER").write_text("live\n")
+        self.set_state(validate_rc="1")
+        self.write(self.dev, "requirements-dev.txt", "numpy\nbroken-dependency\n")
+        self.commit_and_push("bad dependency")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.venv_marker(self.pi / ".venv"), "live")
+        self.assertFalse((self.pi / ".netradar-run/venv-candidate").exists())
+        pip = self.pip_calls()
+        self.assertIn(f"-m venv {self.pi}/.netradar-run/venv-candidate", pip)
+        self.assertEqual(self.restarts(), 0)
+
+    def test_dependency_update_swaps_environments_and_keeps_previous(self):
+        (self.pi / ".venv" / "MARKER").write_text("live\n")
+        self.write(self.dev, "requirements-dev.txt", "numpy\nscipy\n")
+        new = self.commit_and_push("new dependency")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.pi_head(), new)
+        self.assertIsNone(self.venv_marker(self.pi / ".venv"))  # the freshly built candidate env
+        self.assertEqual(self.venv_marker(self.pi / ".netradar-run/venv-previous"), "live")
+
+    def test_rollback_restores_previous_environment(self):
+        (self.pi / ".venv" / "MARKER").write_text("live\n")
+        old = self.pi_head()
+        self.write(self.dev, "requirements-dev.txt", "numpy\nscipy\n")
+        self.write(self.dev, "NO_IQ", "x\n")
+        self.commit_and_push("new dependency breaks the receiver")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.pi_head(), old)
+        self.assertEqual(self.venv_marker(self.pi / ".venv"), "live")
+        self.assertIn("Önceki Python ortamı geri yüklendi", result.stdout)
+
+    def test_missing_mandatory_validation_input_fails(self):
+        self.git(self.dev, "rm", "--quiet", "fixtures/synthetic_adsb_2msps.cu8")
+        before = self.pi_head()
+        self.commit_and_push("fixture removed")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.pi_head(), before)
+        self.assertIn("fixture", result.stdout)
+
+    def test_concurrent_update_is_skipped(self):
+        import fcntl
+        self.write(self.dev, "netradar/app.py", "VERSION = 2\n")
+        self.commit_and_push("runtime change")
+        (self.pi / ".netradar-run").mkdir(exist_ok=True)
+        with open(self.pi / ".netradar-run" / "update.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            result = self.run_update()
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("Başka bir güncelleme çalışıyor", result.stdout)
+        self.assertEqual(self.restarts(), 0)
+
+    def test_bootstrap_from_revision_without_readiness_tool_verifies_new_commit(self):
+        # Production starts from a revision without tools/receiver_ready.py; the new
+        # commit must still be judged by the real readiness tool after the restart.
+        self.env.pop("NETRADAR_READY_COMMAND")
+        self.env["NETRADAR_DIAGNOSTICS_URL"] = "http://127.0.0.1:9/api/diagnostics"  # nothing listens
+        self.write(self.dev, "tools/receiver_ready.py", (ROOT / "tools" / "receiver_ready.py").read_text())
+        new = self.commit_and_push("introduce readiness tool")
+        result = self.run_update()
+        self.assertEqual(self.pi_head(), self.git(self.pi, "rev-parse", "HEAD"))
+        # No backend answers in this sandbox, so the real tool must refuse readiness and roll back.
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertNotEqual(self.pi_head(), new)
+        self.assertIn("unreachable", result.stdout)
 
     def test_broken_api_is_rolled_back_even_if_receiver_was_down(self):
         old = self.pi_head()

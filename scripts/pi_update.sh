@@ -11,7 +11,10 @@
 # 3. Validate the candidate in a separate git worktree before touching the live
 #    checkout: shell syntax, Python byte-compilation, fixture verification and a
 #    synthetic IQ replay through the production pipeline (niced).
-# 4. Install Python dependencies if requirements*.txt changed.
+# 4. If requirements*.txt changed, build the candidate's dependencies in a separate
+#    virtualenv (.netradar-run/venv-candidate) and validate with it; the running
+#    receiver's .venv is never modified. Activation swaps the directories and keeps
+#    the previous environment as .netradar-run/venv-previous for rollback.
 # 5. Restart netradar.service if runtime files changed, then require receiver
 #    readiness (tools/receiver_ready.py): the new commit serves the API, the SDR
 #    supervisor runs, IQ flows at the expected rate with zero application drops.
@@ -41,10 +44,18 @@ BAD_COMMIT_FILE="$STATE_DIR/bad-commit"
 CANDIDATE="$STATE_DIR/candidate"
 HISTORY_DIR="${NETRADAR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/netradar}"
 READY_TOOL="$STATE_DIR/receiver_ready.py"
-old="" new=""
+CANDIDATE_VENV="$STATE_DIR/venv-candidate"
+PREVIOUS_VENV="$STATE_DIR/venv-previous"
+old="" new="" venv_swapped=0
 
 [[ "${NETRADAR_AUTO_UPDATE:-1}" != "0" ]] || exit 0
 mkdir -p "$STATE_DIR"
+# One update at a time (timer, manual run, bootstrap): never race two deployments.
+exec 8>>"$STATE_DIR/update.lock"
+if ! flock -n 8; then
+    log "Başka bir güncelleme çalışıyor; bu deneme atlandı."
+    exit 0
+fi
 
 current_branch="$(git symbolic-ref --quiet --short HEAD || true)"
 if [[ "$current_branch" != "$BRANCH" ]]; then
@@ -97,9 +108,7 @@ backend_ready "" 0 && was_backend=1
 log "Doğrulanıyor: ${old:0:7} -> ${new:0:7}"
 if ! validate_candidate "$new"; then
     remove_candidate
-    if (( requirements_changed )); then
-        install_requirements "$ROOT" || log "Eski bağımlılıklar geri kurulamadı."
-    fi
+    rm -rf "$CANDIDATE_VENV"
     printf '%s\n' "$new" > "$BAD_COMMIT_FILE"
     record "validation_failed" "$VALIDATION_ERROR"
     log "HATA: ${new:0:7} doğrulamadan geçmedi ($VALIDATION_ERROR); canlı kopyaya dokunulmadı."
@@ -109,6 +118,13 @@ remove_candidate
 
 log "Güncelleniyor: ${old:0:7} -> ${new:0:7}"
 git merge --ff-only --quiet "$new"
+# The new revision defines its own readiness; use its tool from here on.
+if [[ -f "$ROOT/tools/receiver_ready.py" ]]; then
+    cp "$ROOT/tools/receiver_ready.py" "$READY_TOOL"
+fi
+if (( requirements_changed )); then
+    activate_candidate_venv
+fi
 
 if ! needs_restart <<<"$changed"; then
     log "Sadece doküman/frontend/test değişti; servis yeniden başlatılmadı."
@@ -258,14 +274,32 @@ needs_restart() {
     return 1
 }
 
-install_requirements() {
-    local tree="$1"
-    if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
-        log ".venv yok; bağımlılıklar servis ilk açılışta kurulacak."
-        return 0
-    fi
-    log "requirements değişti; Python bağımlılıkları kuruluyor..."
-    (cd "$tree" && "$ROOT/.venv/bin/python" -m pip install --quiet -r requirements-dev.txt)
+build_candidate_venv() {
+    # A fresh virtualenv from the same base interpreter, with the candidate's requirements.
+    rm -rf "$CANDIDATE_VENV"
+    log "requirements değişti; aday bağımlılıklar ayrı bir ortamda kuruluyor..."
+    "$ROOT/.venv/bin/python" -m venv "$CANDIDATE_VENV" || return 1
+    (cd "$CANDIDATE" && "$CANDIDATE_VENV/bin/python" -m pip install --quiet -r requirements-dev.txt)
+}
+
+activate_candidate_venv() {
+    # Same file system, so both renames are atomic. Scripts call `.venv/bin/python -m`,
+    # which works from the new location; entry-point shebangs in the venv are not used.
+    rm -rf "$PREVIOUS_VENV"
+    mv "$ROOT/.venv" "$PREVIOUS_VENV"
+    mv "$CANDIDATE_VENV" "$ROOT/.venv"
+    venv_swapped=1
+    log "Yeni Python ortamı etkin; önceki ortam .netradar-run/venv-previous içinde."
+}
+
+restore_previous_venv() {
+    [[ "$venv_swapped" == 1 && -d "$PREVIOUS_VENV" ]] || return 0
+    rm -rf "$STATE_DIR/venv-failed"
+    mv "$ROOT/.venv" "$STATE_DIR/venv-failed"
+    mv "$PREVIOUS_VENV" "$ROOT/.venv"
+    rm -rf "$STATE_DIR/venv-failed"
+    venv_swapped=0
+    log "Önceki Python ortamı geri yüklendi."
 }
 
 remove_candidate() {
@@ -274,7 +308,8 @@ remove_candidate() {
 }
 
 validate_candidate() {
-    # Check the new revision in its own worktree, without touching the live checkout.
+    # Check the new revision in its own worktree, without touching the live checkout or
+    # the live virtualenv. Every step is mandatory: a missing tool fails validation.
     local commit="$1" python="$ROOT/.venv/bin/python" script replay
     VALIDATION_ERROR=""
     remove_candidate
@@ -286,24 +321,22 @@ validate_candidate() {
         [[ -f "$script" ]] || continue
         bash -n "$script" 2>/dev/null || { VALIDATION_ERROR="bash sözdizimi: ${script#"$CANDIDATE"/}"; return 1; }
     done
-    if (( requirements_changed )); then
-        install_requirements "$CANDIDATE" || { VALIDATION_ERROR="bağımlılık kurulumu başarısız"; return 1; }
-    fi
     if [[ ! -x "$python" ]]; then
-        log ".venv yok; Python doğrulaması atlandı."
-        return 0
+        VALIDATION_ERROR=".venv yok; doğrulama yapılamadı"
+        return 1
+    fi
+    if (( requirements_changed )); then
+        build_candidate_venv || { VALIDATION_ERROR="aday bağımlılık kurulumu başarısız"; return 1; }
+        python="$CANDIDATE_VENV/bin/python"
     fi
     (cd "$CANDIDATE" && nice -n 19 "$python" -m compileall -q netradar tools >/dev/null 2>&1) ||
         { VALIDATION_ERROR="Python derleme hatası"; return 1; }
-    if [[ -f "$CANDIDATE/tools/verify_fixtures.py" ]]; then
-        (cd "$CANDIDATE" && nice -n 19 "$python" tools/verify_fixtures.py >/dev/null 2>&1) ||
-            { VALIDATION_ERROR="fixture doğrulaması başarısız"; return 1; }
-    fi
+    (cd "$CANDIDATE" && nice -n 19 "$python" tools/verify_fixtures.py >/dev/null 2>&1) ||
+        { VALIDATION_ERROR="fixture doğrulaması başarısız"; return 1; }
     replay="$CANDIDATE/fixtures/synthetic_adsb_2msps.cu8"
-    if [[ -f "$replay" ]]; then
-        (cd "$CANDIDATE" && nice -n 19 "$python" -m netradar.pipeline --iq "$replay" >/dev/null 2>&1) ||
-            { VALIDATION_ERROR="sentetik IQ pipeline testi başarısız"; return 1; }
-    fi
+    [[ -f "$replay" ]] || { VALIDATION_ERROR="sentetik IQ fixture'ı yok"; return 1; }
+    (cd "$CANDIDATE" && nice -n 19 "$python" -m netradar.pipeline --iq "$replay" >/dev/null 2>&1) ||
+        { VALIDATION_ERROR="sentetik IQ pipeline testi başarısız"; return 1; }
     return 0
 }
 
@@ -311,15 +344,14 @@ rollback() {
     local reason="$1"
     log "HATA: $reason. ${old:0:7} sürümüne geri dönülüyor."
     git reset --quiet --keep "$old"
-    if (( requirements_changed )); then
-        install_requirements "$ROOT" || log "Eski bağımlılıklar geri kurulamadı."
-    fi
+    restore_previous_venv
     printf '%s\n' "$new" > "$BAD_COMMIT_FILE"
     record "rolled_back" "$reason"
     if service_wanted; then
         svc restart "$SERVICE" || true
-        receiver_ready "$old" "$HEALTH_TIMEOUT" "$HEALTH_SETTLE" ||
-            backend_ready "$old" 10 ||
+        # No commit requirement: the previous revision may predate build identity.
+        receiver_ready "" "$HEALTH_TIMEOUT" "$HEALTH_SETTLE" ||
+            backend_ready "" 10 ||
             log "Eski sürüm de sağlıklı açılmadı; alıcıyı kontrol et."
     fi
     exit 1
