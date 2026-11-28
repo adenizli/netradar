@@ -381,7 +381,7 @@ run_mac() {
         'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-enabled --quiet netradar.service' \
         </dev/null >/dev/null 2>&1; then
         ATTACHED=1
-        info "Pi'de NetRadar servisi kurulu (otomatik güncelleme açık); ona bağlanılıyor."
+        info "Pi'de NetRadar servisi kurulu; ona bağlanılıyor (güncelleme kanalı ve ayarlar Pi'deki ~/.config/netradar.env)."
         [[ -z "${NETRADAR_GAIN_DB:-}" ]] ||
             info "Not: servis modunda gain Pi'deki ~/.config/netradar.env dosyasından okunur."
         for i in $(seq 1 180); do

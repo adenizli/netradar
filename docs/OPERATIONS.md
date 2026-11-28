@@ -313,9 +313,20 @@ plug cannot be declared in advance. Record it with `soak.sh fault` just before p
 - Pre-deploy validation runs a short, niced replay on the Pi. Its effect on live IQ has
   not been measured beyond the readiness gate.
 - No push alerts: events are logged, not sent anywhere.
+- `netradar-web.service` (a separate web app on port 5173, not part of this repository)
+  runs from the same `~/netradar/.venv`. A release that changes `requirements*.txt`
+  swaps that directory. The running web app keeps working, but after its next restart it
+  uses the new environment, so any extra package installed only for it would be gone.
+  Give it its own virtualenv before such a release.
+- The monitor checks every 30 s and records a snapshot once at least 60 s have passed.
+  Network probes take a few seconds, so snapshots are in practice about 66 s apart, well
+  within the soak report's 120 s gap tolerance.
 - Without `--system`, the journal stays volatile and the watchdog is the OS default.
 
 ## Still to verify on the real station
+
+The step-by-step procedure, with expected results and evidence, is in
+[FAULT_INJECTION.md](FAULT_INJECTION.md).
 
 These are implemented and tested with fakes, but have no real-device evidence yet. Do
 not close #20 before they pass:
