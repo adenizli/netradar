@@ -5,6 +5,9 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 RUNTIME="$ROOT/.netradar-run"
 PI_STATE="$RUNTIME/pi"
+# Receiver ownership: an exclusive flock(2) on this file, held on fd 9 by the launcher.
+# The file is never unlinked or replaced. PID/session files in $PI_STATE are metadata.
+LOCK_FILE="$RUNTIME/launcher.lock"
 BACKEND="http://127.0.0.1:8000"
 RADAR="http://127.0.0.1:5173"
 
@@ -88,11 +91,23 @@ reap_group() {
     kill -KILL -- "-$pgid" 2>/dev/null || true
 }
 
+sdr_owners() {
+    # Processes already holding (or about to hold) the dongle, ours or anyone else's.
+    pgrep -x rtl_sdr 2>/dev/null | tr '\n' ' ' | sed 's/ $//' || true
+}
+
 start_sdr() {
+    local owners
+    owners="$(sdr_owners)"
+    if [[ -n "$owners" ]]; then
+        info "RTL-SDR başka bir süreçte (PID $owners); ikinci bir alıcı başlatılmadı."
+        return 1
+    fi
     info "1090 MHz RTL-SDR alıcısı başlatılıyor..."
-    # Isolate the subprocess group so rtl_sdr also stops at shutdown.
+    # Isolate the subprocess group so rtl_sdr also stops at shutdown. 9>&-: children
+    # must not inherit the ownership lock, or an orphan could hold it after a crash.
     setsid .venv/bin/python -m netradar.pipeline --rtl-sdr \
-        --gain-db "${NETRADAR_GAIN_DB:-35}" --backend-url "$BACKEND" --diagnostics &
+        --gain-db "${NETRADAR_GAIN_DB:-35}" --backend-url "$BACKEND" --diagnostics 9>&- &
     SDR_PID=$!
     SDR_STARTED="$(mono_now)"
     write_supervisor_status running
@@ -138,22 +153,55 @@ cleanup_pi() {
     fi
 }
 
+legacy_owner() {
+    # A live launcher recorded in the metadata that predates the flock lock. A PID
+    # reused by an unrelated process does not match and is never signalled.
+    local pid="" args=""
+    [[ ! -r "$PI_STATE/pid" ]] || read -r pid < "$PI_STATE/pid" || true
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] || return 1
+    args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+    if [[ "$args" == *"start.sh --pi"* || "$args" == *"start.sh --service"* ]]; then
+        printf '%s\n' "$pid"
+        return 0
+    fi
+    return 1
+}
+
+acquire_receiver_lock() {
+    local pid="" stale
+    mkdir -p "$RUNTIME"
+    # Atomic and race-free; the kernel releases it however this launcher exits.
+    exec 9>>"$LOCK_FILE"
+    if ! flock -n 9; then
+        [[ ! -r "$PI_STATE/pid" ]] || read -r pid < "$PI_STATE/pid" || true
+        die "Pi üzerinde NetRadar zaten çalışıyor (alıcı kilidi başka bir başlatıcıda${pid:+, kayıtlı PID $pid})."
+    fi
+    if pid="$(legacy_owner)"; then
+        die "Kilit öncesi sürümden bir NetRadar başlatıcısı çalışıyor (PID $pid); önce onu durdurun."
+    fi
+    if [[ -e "$PI_STATE" ]]; then
+        # We hold the lock, so no cooperating launcher owns this metadata any more.
+        stale="$RUNTIME/pi.stale.$(date +%s).$$"
+        mv "$PI_STATE" "$stale"
+        info "Sahipsiz eski oturum bilgisi kenara alındı: ${stale#"$ROOT"/} (hiçbir süreç sonlandırılmadı)."
+        # Keep the five newest stale records (pi.stale.<epoch>[.<pid>]) for diagnosis.
+        local stales=() i
+        while IFS= read -r stale; do
+            stales+=("$stale")
+        done < <(cd "$RUNTIME" && ls -1d pi.stale.* 2>/dev/null | sort -t. -k3,3n)
+        for ((i = 0; i + 5 < ${#stales[@]}; i++)); do rm -rf "${RUNTIME:?}/${stales[i]}"; done
+    fi
+    mkdir "$PI_STATE"
+}
+
 run_pi() {
     [[ "$(uname -s)" == "Linux" ]] || die "--pi modu Linux/Raspberry Pi içindir."
     [[ "${NETRADAR_SESSION_ID:-}" =~ ^[0-9a-f]{32}$ ]] || die "Geçersiz başlatma oturumu."
     need rtl_sdr "Pi üzerinde: sudo apt install rtl-sdr"
     need curl "Pi üzerinde: sudo apt install curl"
     need setsid "util-linux paketi gerekli."
-    mkdir -p "$RUNTIME"
-    if ! mkdir "$PI_STATE" 2>/dev/null; then
-        local pid=""
-        [[ ! -r "$PI_STATE/pid" ]] || read -r pid < "$PI_STATE/pid"
-        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-            die "Pi üzerinde NetRadar zaten çalışıyor."
-        fi
-        rm -rf "$PI_STATE"
-        mkdir "$PI_STATE" || die "Başka NetRadar oturumu başlatılıyor."
-    fi
+    need flock "util-linux paketi gerekli."
+    acquire_receiver_lock
     printf '%s\n' "$$" > "$PI_STATE/pid"
     printf '%s\n' "$NETRADAR_SESSION_ID" > "$PI_STATE/session"
     SUPERVISOR_MODE="${1:-pi}"
@@ -188,7 +236,7 @@ run_pi() {
     export NETRADAR_SUPERVISOR_STATUS="$SUPERVISOR_STATUS"
     info "FastAPI başlatılıyor (Pi localhost; erişim SSH tüneliyle)..."
     NETRADAR_EXPECT_RECEIVER=1 .venv/bin/python -m uvicorn netradar.backend.server:app \
-        --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-headers &
+        --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-headers 9>&- &
     API_PID=$!
     local attempt
     for attempt in $(seq 1 50); do
@@ -197,7 +245,11 @@ run_pi() {
         sleep 0.3
     done
     ready "$BACKEND/healthz" || die "Backend sağlık kontrolü başarısız."
-    start_sdr
+    if ! start_sdr; then
+        [[ "$SUPERVISOR_MODE" == "service" ]] || die "RTL-SDR meşgul; alıcı başlatılamadı."
+        LAST_RC=75 LAST_RUN=0 SDR_STARTED="$(mono_now)"
+        schedule_restart
+    fi
     # Service mode supervises the SDR pipeline itself: FastAPI stays up (so the
     # failure stays visible in /api/diagnostics) and only the pipeline restarts,
     # with bounded backoff. systemd restarts the whole unit if FastAPI dies.
@@ -219,12 +271,16 @@ run_pi() {
         if [[ -z "$SDR_PID" && -n "$RESTART_IN" ]]; then
             if (( RESTART_IN <= 0 )); then
                 RESTART_IN=""
-                start_sdr
+                if ! start_sdr; then
+                    LAST_RC=75 LAST_RUN=0
+                    schedule_restart
+                fi
             else
                 RESTART_IN=$((RESTART_IN - 1))
             fi
         fi
-        sleep 1
+        # Transient children inherit fd 9 too; the long-lived ones must not hold the lock.
+        sleep 1 9>&-
     done
 }
 
