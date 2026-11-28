@@ -49,8 +49,8 @@ RECOVERY_LIMIT_SECONDS = 600     # declared fault -> live receiver again
 MIN_DISK_FREE_BYTES = 1 << 30
 # Acceptance gates this report must measure itself; NOT_MEASURED on any of them means
 # the soak is INCOMPLETE, never PASS. The remaining gates need separate evidence.
-REQUIRED_GATES = ("duration", "iq_sample_loss", "unexplained_restarts", "bounded_memory_storage",
-                  "fault_recovery")
+REQUIRED_GATES = ("duration", "pinned_revision", "iq_sample_loss", "unexplained_restarts",
+                  "bounded_memory_storage", "fault_recovery")
 
 
 def _read_jsonl(*paths: Path) -> list[dict]:
@@ -98,30 +98,32 @@ def _count(capture: dict, stage: str, name: str) -> int:
     return value if type(value) is int else 0
 
 
-def capture_totals(snapshots: list[dict], all_snapshots: list[dict]) -> tuple[dict, list[dict]]:
+def capture_totals(snapshots: list[dict], since: float, interval: float) -> tuple[dict, list[dict]]:
     """Sum counter increases per capture inside the window.
 
-    A capture whose first in-window snapshot is also its first snapshot overall started
-    inside the window (or within one interval before it), so its counters count from
-    zero. Otherwise the first in-window snapshot is the baseline. Activity after a
-    capture's last snapshot (at most one interval) is not observed.
+    A capture that started inside the window (start estimated as snapshot time minus
+    its monotonic elapsed time, with one interval of tolerance) counts from zero.
+    Otherwise its first in-window snapshot is the baseline, so pre-window activity is
+    never counted. Activity after a capture's last snapshot (at most one interval) and
+    before the first in-window snapshot of an older capture is not observed.
     """
-    seen_before = set()
-    first_index = {id(s): i for i, s in enumerate(all_snapshots)}
-    for snapshot in all_snapshots[:first_index[id(snapshots[0])]] if snapshots else []:
-        if (capture := _capture(snapshot)) is not None:
-            seen_before.add(capture.get("capture_id"))
     groups: dict[str, list[dict]] = {}
+    started_inside: dict[str, bool] = {}
     for snapshot in snapshots:
         capture = _capture(snapshot)
         if capture is not None and capture.get("capture_id"):
-            groups.setdefault(capture["capture_id"], []).append(capture)
+            key = capture["capture_id"]
+            if key not in groups:
+                elapsed = capture.get("elapsed_seconds")
+                started_inside[key] = (isinstance(elapsed, (int, float))
+                                       and snapshot["at_unix"] - elapsed >= since - interval)
+            groups.setdefault(key, []).append(capture)
     totals = {stage: dict.fromkeys(names, 0) for stage, names in COUNTERS.items()}
     totals["expected_samples"] = 0.0
     per_capture = []
     for capture_id, captures in groups.items():
         first, last = captures[0], captures[-1]
-        baseline = None if capture_id not in seen_before else first
+        baseline = None if started_inside[capture_id] else first
         entry = {"capture_id": capture_id, "source": last.get("source"), "run_status": last.get("run_status"),
                  "snapshots": len(captures)}
         for stage, names in COUNTERS.items():
@@ -140,14 +142,21 @@ def coverage(snapshots: list[dict], since: float, until: float, interval: float)
     """Observed time, telemetry gaps and receiver availability, all from snapshot spacing."""
     gaps = []
     observed = available = 0.0
-    null_diagnostics = 0
+    null_diagnostics = unsynced = 0
     previous = None
     for snapshot in snapshots:
         if snapshot.get("diagnostics") is None:
             null_diagnostics += 1
+        if not snapshot.get("clock_synced", True):
+            unsynced += 1
         if previous is not None:
-            gap = snapshot["at_unix"] - previous["at_unix"]
             same_boot = snapshot.get("boot_id") == previous.get("boot_id")
+            # Within one boot the monotonic clock is immune to NTP steps.
+            if same_boot and isinstance(snapshot.get("monotonic"), (int, float)) and isinstance(
+                    previous.get("monotonic"), (int, float)):
+                gap = snapshot["monotonic"] - previous["monotonic"]
+            else:
+                gap = snapshot["at_unix"] - previous["at_unix"]
             if 0 < gap <= 2 * interval and same_boot:
                 observed += gap
                 state = (previous.get("diagnostics") or {}).get("receiver_state")
@@ -172,6 +181,7 @@ def coverage(snapshots: list[dict], since: float, until: float, interval: float)
         "receiver_availability": None if not observed else round(available / observed, 5),
         "snapshots": len(snapshots),
         "snapshots_without_diagnostics": null_diagnostics,
+        "snapshots_with_unsynced_clock": unsynced,
         "telemetry_gaps": gaps + edges,
     }
 
@@ -280,15 +290,18 @@ def _gate(status: str, detail: str) -> dict:
     return {"status": status, "detail": detail}
 
 
-def evaluate(*, snapshots, all_snapshots, restarts, deployments, events, faults, since, until,
+def evaluate(*, snapshots, restarts, deployments, events, faults, since, until,
              required_seconds, interval, station=None, meta=None) -> dict:
     cov = coverage(snapshots, since, until, interval)
-    totals, per_capture = capture_totals(snapshots, all_snapshots) if snapshots else (
+    totals, per_capture = capture_totals(snapshots, since, interval) if snapshots else (
         {stage: dict.fromkeys(names, 0) for stage, names in COUNTERS.items()} | {"expected_samples": 0.0}, [])
     aircraft = aircraft_summary(snapshots, station)
     resources = resources_summary(snapshots)
     builds = sorted({json.dumps((s.get("diagnostics") or {}).get("build"), sort_keys=True)
                      for s in snapshots if (s.get("diagnostics") or {}).get("build")})
+    commits = {json.loads(b).get("commit") for b in builds}
+    dirty = any(json.loads(b).get("dirty") for b in builds)
+    activations = [d for d in deployments if str(d.get("result", "")).startswith(("deployed", "rolled_back"))]
     fault_times = sorted(f["at_unix"] for f in faults)
 
     def explained(restart):
@@ -301,17 +314,30 @@ def evaluate(*, snapshots, all_snapshots, restarts, deployments, events, faults,
         "PASS" if complete else "INCOMPLETE",
         f"observed {cov['observed_seconds'] / 3600:.2f} h of {required_seconds / 3600:.0f} h required "
         f"(window {cov['window_seconds'] / 3600:.2f} h, {len(cov['telemetry_gaps'])} telemetry gaps)")
+    if not builds:
+        gates["pinned_revision"] = _gate("NOT_MEASURED", "no build identity recorded")
+    else:
+        pinned = len(commits) == 1 and None not in commits and not dirty and not activations
+        gates["pinned_revision"] = _gate(
+            "PASS" if pinned else "FAIL",
+            f"{len(commits)} commit(s) observed{', dirty build' if dirty else ''}, "
+            f"{len(activations)} deployment/rollback(s) in the window")
     acquired = totals["acquisition"]["complex_samples"]
     dropped = totals["acquisition"]["queue_dropped_samples"]
     gaps = totals["dsp"]["chunk_gaps"]
+    evidence = sum(entry["observed_seconds"] for entry in per_capture)
     if not acquired:
         gates["iq_sample_loss"] = _gate("NOT_MEASURED", "no acquired samples recorded")
     else:
-        gates["iq_sample_loss"] = _gate(
-            "PASS" if dropped == 0 and gaps == 0 else "FAIL",
-            f"{dropped} samples dropped by the application queue, {gaps} DSP gaps, "
-            f"{acquired:,} acquired ({acquired / totals['expected_samples']:.4%} of expected)"
-            if totals["expected_samples"] else f"{dropped} dropped, {gaps} gaps")
+        share = f" ({acquired / totals['expected_samples']:.4%} of expected)" if totals["expected_samples"] else ""
+        detail = (f"{dropped} samples dropped by the application queue, {gaps} DSP gaps, {acquired:,} "
+                  f"acquired{share} over {evidence / 3600:.2f} h of capture evidence")
+        if dropped or gaps:
+            status = "FAIL"
+        else:
+            # Zero observed drops is only proof for the time actually covered by snapshots.
+            status = "PASS" if evidence >= required_seconds * 0.99 else "INCOMPLETE"
+        gates["iq_sample_loss"] = _gate(status, detail)
     gates["unexplained_restarts"] = _gate(
         "PASS" if not unexplained else "FAIL",
         f"{len(restarts)} receiver restarts, {len(unexplained)} not within "
@@ -408,7 +434,8 @@ def markdown(report: dict) -> str:
         "", "## Availability and telemetry", "",
         f"- Observed {cov['observed_seconds'] / 3600:.2f} h in {cov['snapshots']} snapshots; receiver live "
         f"{availability} of observed time.",
-        f"- Snapshots without diagnostics (backend unreachable): {cov['snapshots_without_diagnostics']}.",
+        f"- Snapshots without diagnostics (backend unreachable): {cov['snapshots_without_diagnostics']}; "
+        f"with an unsynchronized clock: {cov['snapshots_with_unsynced_clock']}.",
         f"- Telemetry gaps: {len(cov['telemetry_gaps'])}"
         + "".join(f"\n  - {_fmt_time(g['from_unix'])} → {_fmt_time(g['to_unix'])} ({g['seconds']:.0f} s"
                   f"{', reboot' if g['reboot'] else ''})" for g in cov["telemetry_gaps"][:20]),
@@ -477,8 +504,8 @@ def build(args) -> dict:
         raise SystemExit("soak_report: --since or --meta with started_at_unix is required")
     hours = args.hours if args.hours is not None else meta.get("hours", 24)
     until = args.until if args.until is not None else min(time.time(), since + hours * 3600)
-    all_snapshots = sorted(load_snapshots(Path(args.metrics_dir)), key=lambda s: s.get("at_unix", 0))
-    window = [s for s in all_snapshots if since <= s.get("at_unix", -1) <= until]
+    window = sorted((s for s in load_snapshots(Path(args.metrics_dir)) if since <= s.get("at_unix", -1) <= until),
+                    key=lambda s: s.get("at_unix", 0))
 
     def in_window(items, key):
         return [i for i in items if isinstance(i.get(key), (int, float)) and since <= i[key] <= until]
@@ -488,7 +515,7 @@ def build(args) -> dict:
     if args.station_lat is not None and args.station_lon is not None:
         station = (args.station_lat, args.station_lon)
     return evaluate(
-        snapshots=window, all_snapshots=all_snapshots,
+        snapshots=window,
         restarts=in_window(_read_jsonl(state / "receiver-restarts.jsonl.1", state / "receiver-restarts.jsonl"), "at_unix"),
         deployments=in_window(_read_jsonl(state / "deployments.jsonl.1", state / "deployments.jsonl"), "at_unix"),
         events=in_window(_read_jsonl(Path(args.log_dir) / "events.jsonl.1", Path(args.log_dir) / "events.jsonl"), "at"),

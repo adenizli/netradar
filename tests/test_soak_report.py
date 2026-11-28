@@ -49,9 +49,9 @@ def snapshot(at, *, capture="cap-1", elapsed, dropped=0, gaps=0, state="receivin
             "diagnostics": diag, "aircraft": list(aircraft)}
 
 
-def run(snapshots, *, hours=24, restarts=(), faults=(), station=None, since=T0, until=None):
+def run(snapshots, *, hours=24, restarts=(), faults=(), station=None, since=T0, until=None, deployments=()):
     until = until if until is not None else since + hours * 3600
-    return evaluate(snapshots=snapshots, all_snapshots=snapshots, restarts=list(restarts), deployments=[],
+    return evaluate(snapshots=snapshots, restarts=list(restarts), deployments=list(deployments),
                     events=[], faults=list(faults), since=since, until=until, required_seconds=hours * 3600,
                     interval=60.0, station=station)
 
@@ -65,7 +65,9 @@ class GateTest(unittest.TestCase):
         report = run(clean_day(120))
         self.assertEqual(report["verdict"], "INCOMPLETE")
         self.assertEqual(report["gates"]["duration"]["status"], "INCOMPLETE")
-        self.assertEqual(report["gates"]["iq_sample_loss"]["status"], "PASS")
+        # Zero drops in 2 h is evidence for 2 h only.
+        self.assertEqual(report["gates"]["iq_sample_loss"]["status"], "INCOMPLETE")
+        self.assertIn("0 samples dropped", report["gates"]["iq_sample_loss"]["detail"])
 
     def test_full_day_without_declared_fault_is_still_incomplete(self):
         report = run(clean_day())
@@ -100,6 +102,24 @@ class GateTest(unittest.TestCase):
         report = run(clean_day(120), hours=2, restarts=[{"at_unix": T0 + 600, "exit_code": 2, "run_seconds": 600}])
         self.assertEqual(report["gates"]["unexplained_restarts"]["status"], "FAIL")
 
+    def test_zero_drops_without_enough_evidence_is_not_a_pass(self):
+        day = clean_day()
+        for item in day[120:]:
+            item["diagnostics"] = None  # backend unreachable: no counters for most of the day
+        report = run(day)
+        self.assertEqual(report["gates"]["iq_sample_loss"]["status"], "INCOMPLETE")
+        self.assertNotEqual(report["verdict"], "PASS")
+
+    def test_revision_change_or_deployment_breaks_the_pin(self):
+        day = clean_day(120)
+        for item in day[60:]:
+            item["diagnostics"]["build"] = {"commit": "b" * 40, "ref": "stable", "dirty": False}
+        self.assertEqual(run(day, hours=2)["gates"]["pinned_revision"]["status"], "FAIL")
+        deployed = run(clean_day(120), hours=2,
+                       deployments=[{"at_unix": T0 + 600, "result": "deployed", "to": "c" * 40}])
+        self.assertEqual(deployed["gates"]["pinned_revision"]["status"], "FAIL")
+        self.assertEqual(run(clean_day(120), hours=2)["gates"]["pinned_revision"]["status"], "PASS")
+
     def test_memory_growth_fails(self):
         day = [snapshot(T0 + 60 * i, elapsed=60.0 * i + 1, rss=40_000_000 + 200_000 * i) for i in range(121)]
         report = run(day, hours=2)
@@ -114,12 +134,30 @@ class CounterTest(unittest.TestCase):
         # A new capture starts inside the window: its counters count from zero.
         restarted = [snapshot(T0 + 300 + 60 * i, capture="new", elapsed=30.0 + 60 * i, crc=7 + i) for i in range(2)]
         snapshots = [before, *inside, *restarted]
-        report = evaluate(snapshots=snapshots[1:], all_snapshots=snapshots, restarts=[], deployments=[], events=[],
+        report = evaluate(snapshots=snapshots[1:], restarts=[], deployments=[], events=[],
                           faults=[], since=T0, until=T0 + 600, required_seconds=600, interval=60.0)
         decoder = report["counters"]["decoder"]
         self.assertEqual(decoder["crc_clean"], (512 - 510) + 8)  # baseline for "old", zero for "new"
         expected = (1180.0 - 1060.0 + 90.0) * RATE
         self.assertAlmostEqual(report["counters"]["expected_samples"], expected)
+
+    def test_capture_running_before_the_window_is_not_counted_from_zero(self):
+        # The monitor was installed after the receiver started: no earlier snapshots exist.
+        inside = [snapshot(T0 + 60 * i, capture="old", elapsed=5000.0 + 60 * i, crc=900 + i) for i in range(3)]
+        report = evaluate(snapshots=inside, restarts=[], deployments=[], events=[], faults=[], since=T0,
+                          until=T0 + 180, required_seconds=180, interval=60.0)
+        self.assertEqual(report["counters"]["decoder"]["crc_clean"], 2)
+
+    def test_gaps_use_monotonic_time_within_a_boot(self):
+        snapshots = [snapshot(T0 + 60 * i, elapsed=60.0 * i + 1) for i in range(4)]
+        snapshots[2]["at_unix"] += 3600  # NTP stepped the wall clock forward
+        snapshots[3]["at_unix"] += 3600
+        snapshots[2]["clock_synced"] = False
+        report = run(snapshots, hours=1, until=T0 + 7200)
+        self.assertEqual([g for g in report["coverage"]["telemetry_gaps"] if not g["reboot"]
+                          and g["from_unix"] != snapshots[-1]["at_unix"]], [])
+        self.assertEqual(report["coverage"]["observed_seconds"], 180.0)
+        self.assertEqual(report["coverage"]["snapshots_with_unsynced_clock"], 1)
 
     def test_telemetry_gaps_and_reboots(self):
         snapshots = [snapshot(T0, elapsed=1), snapshot(T0 + 60, elapsed=61),
