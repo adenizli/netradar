@@ -25,6 +25,13 @@ def report(*, samples=2_000_000, elapsed=1.0, dropped=0, state="receiving", sour
     }
 
 
+def with_delivery(value, counters):
+    delivery = value["capture"]["stages"]["delivery"]
+    delivery["status"] = "measured"
+    delivery["counters"].update(counters)
+    return value
+
+
 class InstantTest(unittest.TestCase):
     def test_live_receiver_is_ready(self):
         self.assertEqual(instant_problems(report(), expect_commit=COMMIT), [])
@@ -39,26 +46,32 @@ class InstantTest(unittest.TestCase):
             "stale": (report(age=9.0), "stale"),
             "replay": (report(source="replay"), "not rf"),
             "failed": (report(run_status="failed"), "failed"),
-            "drops": (report(dropped=8192), "8192 IQ samples dropped"),
         }
         for name, (value, reason) in cases.items():
             with self.subTest(name):
                 problems = instant_problems(value, expect_commit=COMMIT)
                 self.assertTrue(any(reason in p for p in problems), problems)
 
-    def test_delivery_failures_or_full_queue_are_not_ready(self):
-        def with_delivery(counters, queue=None):
-            value = report()
-            delivery = value["capture"]["stages"]["delivery"]
-            delivery["status"] = "measured"
-            delivery["counters"].update(counters)
-            if queue is not None:
-                delivery["queue"] = queue
-            return value
-        self.assertEqual(instant_problems(with_delivery({"accepted": 40})), [])
-        self.assertIn("unconfirmed=1", instant_problems(with_delivery({"unconfirmed": 1}))[0])
-        self.assertIn("full", instant_problems(with_delivery({}, {"depth": 256, "capacity": 256,
-                                                                  "high_water": 256}))[0])
+    def test_full_delivery_queue_is_not_ready(self):
+        value = with_delivery(report(), {})
+        value["capture"]["stages"]["delivery"]["queue"] = {"depth": 256, "capacity": 256, "high_water": 256}
+        self.assertIn("full", instant_problems(value)[0])
+
+    def test_old_drops_and_delivery_failures_do_not_block_readiness(self):
+        # A long-running capture that once dropped IQ and lost one event is ready if
+        # nothing new happens during the settle window.
+        old = with_delivery(report(dropped=8192), {"unconfirmed": 1})
+        self.assertEqual(instant_problems(old), [])
+        first = with_delivery(report(samples=2_000_000, elapsed=1.0, dropped=8192), {"unconfirmed": 1})
+        last = with_delivery(report(samples=42_000_000, elapsed=21.0, dropped=8192), {"unconfirmed": 1})
+        self.assertEqual(window_problems(first, last, min_rate_fraction=0.95), [])
+
+    def test_new_drops_or_delivery_failures_in_the_window_are_not_ready(self):
+        first = with_delivery(report(samples=2_000_000, elapsed=1.0, dropped=0), {})
+        last = with_delivery(report(samples=42_000_000, elapsed=21.0, dropped=16384), {"undelivered": 2})
+        problems = window_problems(first, last, min_rate_fraction=0.95)
+        self.assertTrue(any("16384 IQ samples dropped" in p for p in problems), problems)
+        self.assertTrue(any("undelivered=2" in p for p in problems), problems)
 
     def test_backend_only_ignores_receiver_state(self):
         self.assertEqual(instant_problems(report(state="receiver_down", supervisor="backoff"),

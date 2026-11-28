@@ -8,6 +8,8 @@ IQ loss. This tool polls ``/api/diagnostics`` and checks, for one RF capture:
 - the backend answers and, if requested, runs the expected commit;
 - the SDR supervisor (when present) is ``running``, not in backoff;
 - the capture is ``rf``, ``running`` and its heartbeat is fresh;
+- drop and delivery-failure counters (lifetime totals of a capture) do not increase
+  during the settle window;
 - ``receiver_state`` is ``receiving`` or ``no_valid_traffic`` (IQ is flowing; a
   quiet sky without aircraft is not a deployment failure);
 - live delivery to the backend is healthy: nothing rejected, undelivered or
@@ -84,20 +86,15 @@ def instant_problems(report: dict | None, *, expect_commit: str | None = None,
     state = report.get("receiver_state")
     if state not in LIVE_STATES:
         problems.append(f"receiver_state is {state}")
-    dropped = _counter(report, "acquisition", "queue_dropped_samples")
-    if dropped is None:
+    if _counter(report, "acquisition", "queue_dropped_samples") is None:
         problems.append("IQ queue drop counter unavailable")
-    elif dropped:
-        problems.append(f"{dropped} IQ samples dropped by the application queue")
+    # Drop and delivery-failure counters are lifetime totals of the capture; they are
+    # judged as increases within the settle window (window_problems), so one old event
+    # on a long-running capture does not make the receiver "not ready" forever.
     delivery = ((capture.get("stages") or {}).get("delivery") or {})
-    if delivery.get("status") == "measured":
-        failed = {name: _counter(report, "delivery", name) for name in ("rejected", "undelivered", "unconfirmed")}
-        failed = {name: count for name, count in failed.items() if count}
-        if failed:
-            problems.append("backend delivery failures: " + ", ".join(f"{k}={v}" for k, v in failed.items()))
-        queue = delivery.get("queue") or {}
-        if queue.get("capacity") and queue.get("depth") == queue["capacity"]:
-            problems.append("backend delivery queue is full")
+    queue = delivery.get("queue") or {}
+    if delivery.get("status") == "measured" and queue.get("capacity") and queue.get("depth") == queue["capacity"]:
+        problems.append("backend delivery queue is full")
     return problems
 
 
@@ -115,10 +112,24 @@ def window_problems(first: dict, last: dict, *, min_rate_fraction: float) -> lis
         return ["sample throughput unavailable"]
     if t1 <= t0:
         return ["capture clock did not advance"]
+    problems = []
     measured = (s1 - s0) / (t1 - t0)
     if measured < min_rate_fraction * rate:
-        return [f"IQ arrives at {measured:,.0f} S/s, below {min_rate_fraction:.0%} of {rate:,} S/s"]
-    return []
+        problems.append(f"IQ arrives at {measured:,.0f} S/s, below {min_rate_fraction:.0%} of {rate:,} S/s")
+    d0 = _counter(first, "acquisition", "queue_dropped_samples")
+    d1 = _counter(last, "acquisition", "queue_dropped_samples")
+    if d0 is not None and d1 is not None and d1 > d0:
+        problems.append(f"{d1 - d0} IQ samples dropped by the application queue during the settle window")
+    if ((b.get("stages") or {}).get("delivery") or {}).get("status") == "measured":
+        failed = {}
+        for name in ("rejected", "undelivered", "unconfirmed"):
+            before, after = _counter(first, "delivery", name), _counter(last, "delivery", name)
+            if before is not None and after is not None and after > before:
+                failed[name] = after - before
+        if failed:
+            problems.append("backend delivery failures during the settle window: "
+                            + ", ".join(f"{k}={v}" for k, v in failed.items()))
+    return problems
 
 
 def wait_ready(url: str, *, timeout: float, settle: float, expect_commit: str | None = None,
