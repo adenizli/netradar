@@ -46,7 +46,12 @@ HISTORY_DIR="${NETRADAR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/netrada
 READY_TOOL="$STATE_DIR/receiver_ready.py"
 CANDIDATE_VENV="$STATE_DIR/venv-candidate"
 PREVIOUS_VENV="$STATE_DIR/venv-previous"
-old="" new="" venv_swapped=0
+# Written before the live checkout changes, removed when the attempt is recorded. If the
+# updater is killed in between (timeout, power cut), the next run finishes the job.
+PENDING="$STATE_DIR/deploy-pending"
+RETRY_FILE="$STATE_DIR/retry-after"
+RETRY_SECONDS="${NETRADAR_RETRY_SECONDS:-1800}"
+old="" new="" venv_swapped=0 was_ready=0 was_backend=0 requirements_changed=0
 
 [[ "${NETRADAR_AUTO_UPDATE:-1}" != "0" ]] || exit 0
 mkdir -p "$STATE_DIR"
@@ -55,6 +60,10 @@ exec 8>>"$STATE_DIR/update.lock"
 if ! flock -n 8; then
     log "Başka bir güncelleme çalışıyor; bu deneme atlandı."
     exit 0
+fi
+
+if [[ -f "$PENDING" ]]; then
+    recover_pending
 fi
 
 current_branch="$(git symbolic-ref --quiet --short HEAD || true)"
@@ -80,6 +89,12 @@ new="$(git rev-parse "refs/remotes/$REMOTE/$BRANCH")"
 if [[ -f "$BAD_COMMIT_FILE" && "$(cat "$BAD_COMMIT_FILE")" == "$new" ]]; then
     exit 0   # This commit already failed and was rolled back; wait for a newer one.
 fi
+if [[ -f "$RETRY_FILE" ]]; then
+    read -r retry_commit retry_at < "$RETRY_FILE" || true
+    if [[ "$retry_commit" == "$new" && "${retry_at:-0}" =~ ^[0-9]+$ ]] && (( $(date +%s) < retry_at )); then
+        exit 0   # A transient validation error (network, disk); retry later, not every 2 min.
+    fi
+fi
 if ! git merge-base --is-ancestor "$old" "$new"; then
     log "Yerel $BRANCH, $REMOTE/$BRANCH'den ayrışmış; güncelleme atlandı (elle çöz)."
     exit 0
@@ -95,9 +110,13 @@ if grep -q '^requirements' <<<"$changed"; then
     requirements_changed=1
 fi
 
-# Keep this revision's readiness tool: a rollback may return to code without it.
+# Keep this revision's readiness tool: a rollback may return to code without it. A
+# revision that predates the tool is probed with the candidate's own tool, so "was it
+# ready before?" means the same as "is it ready after?".
 if [[ -f "$ROOT/tools/receiver_ready.py" ]]; then
     cp "$ROOT/tools/receiver_ready.py" "$READY_TOOL"
+elif git cat-file -e "$new:tools/receiver_ready.py" 2>/dev/null; then
+    git show "$new:tools/receiver_ready.py" > "$READY_TOOL"
 fi
 
 # Whatever runs now, which can be older than HEAD after a docs-only update.
@@ -109,14 +128,22 @@ log "Doğrulanıyor: ${old:0:7} -> ${new:0:7}"
 if ! validate_candidate "$new"; then
     remove_candidate
     rm -rf "$CANDIDATE_VENV"
+    if (( VALIDATION_TRANSIENT )); then
+        printf '%s %s\n' "$new" "$(( $(date +%s) + RETRY_SECONDS ))" > "$RETRY_FILE"
+        record "validation_error" "$VALIDATION_ERROR"
+        log "HATA: ${new:0:7} doğrulanamadı ($VALIDATION_ERROR); geçici kabul edildi, ${RETRY_SECONDS}s sonra yeniden denenecek."
+        exit 1
+    fi
     printf '%s\n' "$new" > "$BAD_COMMIT_FILE"
     record "validation_failed" "$VALIDATION_ERROR"
     log "HATA: ${new:0:7} doğrulamadan geçmedi ($VALIDATION_ERROR); canlı kopyaya dokunulmadı."
     exit 1
 fi
 remove_candidate
+rm -f "$RETRY_FILE"
 
 log "Güncelleniyor: ${old:0:7} -> ${new:0:7}"
+write_pending
 git merge --ff-only --quiet "$new"
 # The new revision defines its own readiness; use its tool from here on.
 if [[ -f "$ROOT/tools/receiver_ready.py" ]]; then
@@ -124,6 +151,7 @@ if [[ -f "$ROOT/tools/receiver_ready.py" ]]; then
 fi
 if (( requirements_changed )); then
     activate_candidate_venv
+    write_pending
 fi
 
 if ! needs_restart <<<"$changed"; then
@@ -170,9 +198,47 @@ json_string() {
     printf '"%s"' "$(tr -d '\000-\037' <<<"$text")"
 }
 
+write_pending() {
+    printf '%s %s %s %s %s %s\n' "$old" "$new" "$venv_swapped" "$was_ready" "$was_backend" \
+        "$requirements_changed" > "$PENDING.tmp" && mv -f "$PENDING.tmp" "$PENDING"
+}
+
+recover_pending() {
+    # A previous run was interrupted after it started changing the live checkout.
+    local head
+    read -r old new venv_swapped was_ready was_backend requirements_changed < "$PENDING" || true
+    head="$(git rev-parse HEAD)"
+    if [[ "$head" == "$old" && "$venv_swapped" != 1 ]]; then
+        log "Önceki güncelleme birleştirmeden önce kesilmiş (${new:0:7}); canlı kopya değişmedi."
+        record "interrupted_before_activation" ""
+        return 0
+    fi
+    if [[ "$head" != "$new" ]]; then
+        log "HATA: yarım kalmış güncelleme kaydı (${old:0:7} -> ${new:0:7}) HEAD ${head:0:7} ile uyuşmuyor; elle kontrol edin: $PENDING"
+        exit 1
+    fi
+    log "Önceki güncelleme yarıda kesilmiş (${old:0:7} -> ${new:0:7}); hazır olma kontrolü tamamlanıyor."
+    if service_wanted; then
+        svc restart "$SERVICE" || true
+    fi
+    if receiver_ready "$new" "$HEALTH_TIMEOUT" "$HEALTH_SETTLE"; then
+        rm -f "$BAD_COMMIT_FILE"
+        record "deployed_after_interruption" ""
+        log "Güncelleme tamam: ${new:0:7} çalışıyor ve alıcı hazır."
+        exit 0
+    fi
+    if (( was_ready )) || { (( was_backend )) && ! backend_ready "$new" 10; }; then
+        rollback "yarım kalan güncellemede alıcı hazır olmadı: $READY_PROBLEMS"
+    fi
+    record "deployed_receiver_not_ready" "$READY_PROBLEMS"
+    exit 0
+}
+
 record() {
-    # Append one deployment attempt to the persistent history (best effort, capped).
+    # Append one deployment attempt to the persistent history (best effort, capped). Every
+    # attempt ends here, so this also clears the in-progress marker.
     local result="$1" reason="$2" history="$HISTORY_DIR/deployments.jsonl" size=0
+    rm -f "$PENDING"
     mkdir -p "$HISTORY_DIR" 2>/dev/null || return 0
     [[ ! -f "$history" ]] || size="$(wc -c < "$history" | tr -d ' ')"
     if (( size > 262144 )); then mv -f "$history" "$history.1" 2>/dev/null || true; fi
@@ -274,12 +340,21 @@ needs_restart() {
     return 1
 }
 
+bounded() {
+    # Lowest CPU priority, and a time limit where coreutils timeout(1) exists.
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${NETRADAR_PIP_TIMEOUT:-1200}" nice -n 19 "$@"
+    else
+        nice -n 19 "$@"
+    fi
+}
+
 build_candidate_venv() {
     # A fresh virtualenv from the same base interpreter, with the candidate's requirements.
     rm -rf "$CANDIDATE_VENV"
     log "requirements değişti; aday bağımlılıklar ayrı bir ortamda kuruluyor..."
-    "$ROOT/.venv/bin/python" -m venv "$CANDIDATE_VENV" || return 1
-    (cd "$CANDIDATE" && "$CANDIDATE_VENV/bin/python" -m pip install --quiet -r requirements-dev.txt)
+    bounded "$ROOT/.venv/bin/python" -m venv "$CANDIDATE_VENV" || return 1
+    (cd "$CANDIDATE" && bounded "$CANDIDATE_VENV/bin/python" -m pip install --quiet -r requirements-dev.txt)
 }
 
 activate_candidate_venv() {
@@ -311,10 +386,10 @@ validate_candidate() {
     # Check the new revision in its own worktree, without touching the live checkout or
     # the live virtualenv. Every step is mandatory: a missing tool fails validation.
     local commit="$1" python="$ROOT/.venv/bin/python" script replay
-    VALIDATION_ERROR=""
+    VALIDATION_ERROR="" VALIDATION_TRANSIENT=0
     remove_candidate
     if ! git worktree add --quiet --detach --force "$CANDIDATE" "$commit" >/dev/null 2>&1; then
-        VALIDATION_ERROR="git worktree oluşturulamadı"
+        VALIDATION_ERROR="git worktree oluşturulamadı" VALIDATION_TRANSIENT=1
         return 1
     fi
     for script in "$CANDIDATE"/start.sh "$CANDIDATE"/scripts/*.sh; do
@@ -322,11 +397,13 @@ validate_candidate() {
         bash -n "$script" 2>/dev/null || { VALIDATION_ERROR="bash sözdizimi: ${script#"$CANDIDATE"/}"; return 1; }
     done
     if [[ ! -x "$python" ]]; then
-        VALIDATION_ERROR=".venv yok; doğrulama yapılamadı"
+        VALIDATION_ERROR=".venv yok; doğrulama yapılamadı" VALIDATION_TRANSIENT=1
         return 1
     fi
     if (( requirements_changed )); then
-        build_candidate_venv || { VALIDATION_ERROR="aday bağımlılık kurulumu başarısız"; return 1; }
+        # Network or disk trouble is not proof that the commit is bad: retry later.
+        build_candidate_venv ||
+            { VALIDATION_ERROR="aday bağımlılık kurulumu başarısız" VALIDATION_TRANSIENT=1; return 1; }
         python="$CANDIDATE_VENV/bin/python"
     fi
     (cd "$CANDIDATE" && nice -n 19 "$python" -m compileall -q netradar tools >/dev/null 2>&1) ||

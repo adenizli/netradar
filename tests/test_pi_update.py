@@ -52,6 +52,7 @@ FAKE_CURL = """#!/bin/bash
 FAKE_PYTHON = """#!/bin/bash
 echo "$*" >> "$FAKE/pip.log"
 if [ "$1" = -m ] && [ "$2" = venv ]; then
+  [ "$(cat "$FAKE/venv_rc" 2>/dev/null || echo 0)" = 0 ] || exit 1
   mkdir -p "$3/bin" && cp "$0" "$3/bin/python" && exit 0
 fi
 case "$*" in
@@ -474,11 +475,65 @@ class ProductionPolicyTest(UpdaterFixture):
         self.write(self.dev, "tools/receiver_ready.py", (ROOT / "tools" / "receiver_ready.py").read_text())
         new = self.commit_and_push("introduce readiness tool")
         result = self.run_update()
-        self.assertEqual(self.pi_head(), self.git(self.pi, "rev-parse", "HEAD"))
-        # No backend answers in this sandbox, so the real tool must refuse readiness and roll back.
+        # No backend answers in this sandbox, before or after. The pre-update probe used the
+        # candidate's own tool (not /healthz), so nothing got worse: the commit is kept and
+        # the real tool's reason is recorded.
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.pi_head(), new)
+        self.assertEqual(self.history()[-1]["result"], "deployed_receiver_not_ready")
+        self.assertIn("unreachable", self.history()[-1]["reason"])
+
+    def interrupted_after_merge(self, *files):
+        """Simulate an updater killed right after it fast-forwarded the live checkout."""
+        old = self.pi_head()
+        for name in files:
+            self.write(self.dev, name, "x\n")
+        if not files:
+            self.write(self.dev, "netradar/app.py", "VERSION = 2\n")
+        new = self.commit_and_push("release")
+        self.git(self.pi, "fetch", "--quiet", "origin", "main")
+        self.git(self.pi, "merge", "--ff-only", "--quiet", new)
+        (self.pi / ".netradar-run").mkdir(exist_ok=True)
+        (self.pi / ".netradar-run" / "deploy-pending").write_text(f"{old} {new} 0 1 1 0\n")
+        return old, new
+
+    def test_interrupted_deployment_is_completed_on_next_run(self):
+        _, new = self.interrupted_after_merge()
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("yarıda kesilmiş", result.stdout)
+        self.assertEqual(self.pi_head(), new)
+        self.assertEqual(self.restarts(), 1)
+        self.assertEqual(self.history()[-1]["result"], "deployed_after_interruption")
+        self.assertFalse((self.pi / ".netradar-run" / "deploy-pending").exists())
+
+    def test_interrupted_bad_deployment_is_rolled_back_on_next_run(self):
+        old, new = self.interrupted_after_merge("NO_IQ")
+        result = self.run_update()
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertNotEqual(self.pi_head(), new)
-        self.assertIn("unreachable", result.stdout)
+        self.assertEqual(self.pi_head(), old)
+        self.assertEqual((self.pi / ".netradar-run/bad-commit").read_text().strip(), new)
+        self.assertEqual(self.history()[-1]["result"], "rolled_back")
+
+    def test_transient_dependency_failure_is_retried_later_not_blacklisted(self):
+        self.set_state(venv_rc="1")
+        self.write(self.dev, "requirements-dev.txt", "numpy\nscipy\n")
+        new = self.commit_and_push("new dependency while PyPI is down")
+        first = self.run_update()
+        self.assertEqual(first.returncode, 1, first.stdout)
+        self.assertIn("geçici", first.stdout)
+        self.assertFalse((self.pi / ".netradar-run/bad-commit").exists())
+        self.assertEqual(self.history()[-1]["result"], "validation_error")
+        second = self.run_update()  # within the retry delay: no new attempt
+        self.assertEqual((second.returncode, second.stdout), (0, ""))
+        self.set_state(venv_rc="0")
+        self.env["NETRADAR_RETRY_SECONDS"] = "0"
+        retry = self.pi / ".netradar-run" / "retry-after"
+        retry.write_text(f"{new} 0\n")  # the delay has passed
+        third = self.run_update()
+        self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
+        self.assertEqual(self.pi_head(), new)
+        self.assertFalse(retry.exists())
 
     def test_broken_api_is_rolled_back_even_if_receiver_was_down(self):
         old = self.pi_head()

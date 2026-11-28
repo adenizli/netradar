@@ -7,5 +7,6 @@ Type=oneshot
 WorkingDirectory=@ROOT@
 EnvironmentFile=-%h/.config/netradar.env
 ExecStart=/bin/bash "@ROOT@/scripts/pi_update.sh"
-# pip install can take several minutes on a Pi.
-TimeoutStartSec=15min
+# A candidate pip build (niced, capped at 20 min) plus readiness checks can take long on a
+# Pi. If the run is still killed, the next run completes it from .netradar-run/deploy-pending.
+TimeoutStartSec=40min
