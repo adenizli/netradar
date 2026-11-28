@@ -196,6 +196,9 @@ A Pi still running the pre-stable updater follows `main`. Before merging:
 1. Write `NETRADAR_UPDATE_BRANCH=stable` to `~/.config/netradar.env`. The old updater
    honours this variable and skips, because the checkout is on `main`. Add
    `NETRADAR_AUTO_UPDATE=0` to also freeze the new updater.
+   Stop the legacy timer for the migration: `systemctl --user stop netradar-update.timer`.
+   The old updater ignores `NETRADAR_AUTO_UPDATE` and the update lock, and would follow
+   `stable` the old way once the checkout is on it.
 2. After promotion, point the checkout at the channel without changing files:
    `git fetch origin && git switch -C stable HEAD && git branch --set-upstream-to=origin/stable`
    (what `--channel stable` does in the new installer).
@@ -204,7 +207,14 @@ A Pi still running the pre-stable updater follows `main`. Before merging:
    `git show origin/stable:scripts/pi_update.sh > .netradar-run/pi_update_bootstrap.sh &&
    NETRADAR_AUTO_UPDATE=1 bash .netradar-run/pi_update_bootstrap.sh`
 4. Install the updated units: `bash scripts/pi_install_service.sh --user-only` (or the
-   full installer with sudo).
+   full installer with sudo). This re-enables and starts the timer, now running the new
+   updater, which honours `NETRADAR_AUTO_UPDATE=0`.
+
+An updater killed mid-deployment (timeout, power cut) leaves
+`.netradar-run/deploy-pending`. The next run restarts the service and finishes the
+readiness check, or rolls back. Transient validation errors (worktree or dependency
+installation, for example while PyPI is unreachable) are retried after 30 minutes and
+never mark the commit bad.
 
 ### Procedures
 
@@ -271,14 +281,18 @@ hourly CPU, temperature and RSS; throttling flags; deployments; and station even
 
 | Gate | Rule |
 | --- | --- |
-| `duration` | ≥ 24 h observed (snapshot gaps over 2 min do not count) |
-| `iq_sample_loss` | zero application-queue drops and zero DSP gaps |
-| `unexplained_restarts` | every receiver restart within 10 min after a declared fault |
+| `duration` | ≥ 24 h observed, within 2 snapshot intervals (gaps over 2 min do not count) |
+| `pinned_revision` | one clean commit observed, no deployment or rollback inside the window |
+| `iq_sample_loss` | zero application-queue drops and DSP gaps over ≥ 99% of the required time in capture evidence |
+| `acquisition_throughput` | acquired samples ≥ 95% of elapsed × sample rate (upstream/USB loss) |
+| `receiver_availability` | receiver live ≥ 99% of observed time outside declared fault windows |
+| `delivery_losses` | zero rejected, undelivered or unconfirmed backend deliveries |
+| `unexplained_restarts` | every supervisor restart, and every capture change without one (whole-service restart), within 10 min after a declared fault |
 | `bounded_memory_storage` | producer and backend RSS growth ≤ 25% (last tenth vs first tenth), ≤ 4,096 tracked aircraft, ≥ 1 GiB free disk |
 | `fault_recovery` | a live receiver state within 10 min of each declared fault (1-minute resolution) |
 | `no_stale_positions_as_fresh`, `regression_tests` | NOT_MEASURED here: enforced by code and unit tests; run the suites for the soaked commit |
 
-The verdict is PASS only when the first five gates pass. Missing time or a missing fault
+The verdict is PASS only when every gate above except the last row passes. Missing time or a missing fault
 injection gives INCOMPLETE, never PASS. Limits: counters after a capture's last snapshot
 (≤ 1 min before a crash) are not observed, but the restart log still records the crash.
 Positions are sampled once per aircraft per minute, so the range figures are lower

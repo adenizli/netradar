@@ -141,6 +141,9 @@ cleanup_pi() {
             fi
         fi
         wait "$SDR_PID" 2>/dev/null || true
+        # rtl_sdr can outlive its pipeline (stuck USB transfer); without systemd's cgroup
+        # kill (--pi over SSH) it would keep the dongle, so reap the whole group.
+        reap_group "$SDR_PID"
     fi
     if [[ -n "${API_PID:-}" ]]; then
         kill -TERM "$API_PID" 2>/dev/null || true
