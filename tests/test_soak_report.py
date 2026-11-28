@@ -120,6 +120,60 @@ class GateTest(unittest.TestCase):
         self.assertEqual(deployed["gates"]["pinned_revision"]["status"], "FAIL")
         self.assertEqual(run(clean_day(120), hours=2)["gates"]["pinned_revision"]["status"], "PASS")
 
+    def passing_day(self, start_offset=0.0, mutate=None, restarts=()):
+        day = [snapshot(T0 + start_offset + 60 * i, elapsed=60.0 * i + 1, crc=i) for i in range(24 * 60 + 1)]
+        if mutate:
+            mutate(day)
+        fault_at = T0 + 3600
+        return run(day, restarts=list(restarts), faults=[{"at_unix": fault_at, "label": "unplug"}])
+
+    def test_snapshots_offset_from_window_edges_can_still_pass(self):
+        for offset in (1, 30, 59):
+            with self.subTest(offset=offset):
+                report = self.passing_day(offset)
+                self.assertEqual(report["gates"]["duration"]["status"], "PASS", report["gates"]["duration"])
+                self.assertEqual(report["verdict"], "PASS", report["gates"])
+
+    def test_upstream_sample_shortfall_fails(self):
+        def half_rate(day):
+            for item in day:
+                counters = item["diagnostics"]["capture"]["counters"]
+                for stage, key in (("acquisition", "complex_samples"), ("acquisition", "emitted_samples"),
+                                   ("dsp", "samples")):
+                    counters[stage][key] //= 2
+        report = self.passing_day(mutate=half_rate)
+        self.assertEqual(report["gates"]["acquisition_throughput"]["status"], "FAIL")
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_receiver_unavailable_outside_fault_windows_fails(self):
+        def stalled(day):
+            for item in day[::2]:
+                item["diagnostics"]["receiver_state"] = "receiver_silent"
+        report = self.passing_day(mutate=stalled)
+        self.assertEqual(report["gates"]["receiver_availability"]["status"], "FAIL")
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_delivery_losses_fail(self):
+        def lossy(day):
+            for item in day[100:]:
+                item["diagnostics"]["capture"]["counters"]["delivery"]["undelivered"] = 5
+        report = self.passing_day(mutate=lossy)
+        self.assertEqual(report["gates"]["delivery_losses"]["status"], "FAIL")
+
+    def test_whole_service_restart_without_log_line_is_unexplained(self):
+        def replaced(day):
+            for i, item in enumerate(day[700:]):  # a new capture mid-run, no supervisor log entry
+                capture = item["diagnostics"]["capture"]
+                capture["capture_id"] = "cap-2"
+                capture["elapsed_seconds"] = 60.0 * i + 5
+        report = self.passing_day(mutate=replaced)
+        self.assertEqual(len(report["service_restarts_unix"]), 1)
+        self.assertEqual(report["gates"]["unexplained_restarts"]["status"], "FAIL")
+        # The same capture change right after a logged supervisor restart is that restart.
+        logged = self.passing_day(mutate=replaced, restarts=[{"at_unix": T0 + 700 * 60 - 60, "exit_code": 2,
+                                                              "run_seconds": 600}])
+        self.assertEqual(logged["service_restarts_unix"], [])
+
     def test_memory_growth_fails(self):
         day = [snapshot(T0 + 60 * i, elapsed=60.0 * i + 1, rss=40_000_000 + 200_000 * i) for i in range(121)]
         report = run(day, hours=2)

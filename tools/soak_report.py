@@ -49,8 +49,12 @@ RECOVERY_LIMIT_SECONDS = 600     # declared fault -> live receiver again
 MIN_DISK_FREE_BYTES = 1 << 30
 # Acceptance gates this report must measure itself; NOT_MEASURED on any of them means
 # the soak is INCOMPLETE, never PASS. The remaining gates need separate evidence.
-REQUIRED_GATES = ("duration", "pinned_revision", "iq_sample_loss", "unexplained_restarts",
+REQUIRED_GATES = ("duration", "pinned_revision", "iq_sample_loss", "acquisition_throughput",
+                  "receiver_availability", "delivery_losses", "unexplained_restarts",
                   "bounded_memory_storage", "fault_recovery")
+MIN_THROUGHPUT_FRACTION = 0.95   # acquired / (elapsed x sample rate), as in receiver_ready
+MIN_AVAILABILITY = 0.99          # live receiver share of observed time outside fault windows
+RESTART_MATCH_SECONDS = 180      # a new capture this soon after a logged restart is that restart
 
 
 def _read_jsonl(*paths: Path) -> list[dict]:
@@ -138,10 +142,19 @@ def capture_totals(snapshots: list[dict], since: float, interval: float) -> tupl
     return totals, per_capture
 
 
-def coverage(snapshots: list[dict], since: float, until: float, interval: float) -> dict:
-    """Observed time, telemetry gaps and receiver availability, all from snapshot spacing."""
+def _in_fault_window(at: float, fault_times: list[float]) -> bool:
+    return any(0 <= at - fault <= RECOVERY_LIMIT_SECONDS for fault in fault_times)
+
+
+def coverage(snapshots: list[dict], since: float, until: float, interval: float,
+             fault_times: list[float] = ()) -> dict:
+    """Observed time, telemetry gaps and receiver availability, all from snapshot spacing.
+
+    Availability excludes intervals starting within a declared fault's recovery window,
+    where downtime is the expected result of the injected fault.
+    """
     gaps = []
-    observed = available = 0.0
+    observed = available = judged = judged_available = 0.0
     null_diagnostics = unsynced = 0
     previous = None
     for snapshot in snapshots:
@@ -159,9 +172,11 @@ def coverage(snapshots: list[dict], since: float, until: float, interval: float)
                 gap = snapshot["at_unix"] - previous["at_unix"]
             if 0 < gap <= 2 * interval and same_boot:
                 observed += gap
-                state = (previous.get("diagnostics") or {}).get("receiver_state")
-                if state in LIVE_STATES:
-                    available += gap
+                live = (previous.get("diagnostics") or {}).get("receiver_state") in LIVE_STATES
+                available += gap if live else 0.0
+                if not _in_fault_window(previous["at_unix"], list(fault_times)):
+                    judged += gap
+                    judged_available += gap if live else 0.0
             elif gap > 0:
                 gaps.append({"from_unix": previous["at_unix"], "to_unix": snapshot["at_unix"],
                              "seconds": round(gap, 1), "reboot": not same_boot})
@@ -179,6 +194,7 @@ def coverage(snapshots: list[dict], since: float, until: float, interval: float)
         "observed_seconds": round(observed, 1),
         "receiver_available_seconds": round(available, 1),
         "receiver_availability": None if not observed else round(available / observed, 5),
+        "receiver_availability_outside_faults": None if not judged else round(judged_available / judged, 5),
         "snapshots": len(snapshots),
         "snapshots_without_diagnostics": null_diagnostics,
         "snapshots_with_unsynced_clock": unsynced,
@@ -292,7 +308,8 @@ def _gate(status: str, detail: str) -> dict:
 
 def evaluate(*, snapshots, restarts, deployments, events, faults, since, until,
              required_seconds, interval, station=None, meta=None) -> dict:
-    cov = coverage(snapshots, since, until, interval)
+    fault_times = sorted(f["at_unix"] for f in faults)
+    cov = coverage(snapshots, since, until, interval, fault_times)
     totals, per_capture = capture_totals(snapshots, since, interval) if snapshots else (
         {stage: dict.fromkeys(names, 0) for stage, names in COUNTERS.items()} | {"expected_samples": 0.0}, [])
     aircraft = aircraft_summary(snapshots, station)
@@ -302,14 +319,31 @@ def evaluate(*, snapshots, restarts, deployments, events, faults, since, until,
     commits = {json.loads(b).get("commit") for b in builds}
     dirty = any(json.loads(b).get("dirty") for b in builds)
     activations = [d for d in deployments if str(d.get("result", "")).startswith(("deployed", "rolled_back"))]
-    fault_times = sorted(f["at_unix"] for f in faults)
 
-    def explained(restart):
-        return any(0 <= restart["at_unix"] - at <= RECOVERY_LIMIT_SECONDS for at in fault_times)
+    def explained(at):
+        return _in_fault_window(at, fault_times)
 
-    unexplained = [r for r in restarts if not explained(r)]
+    unexplained = [r for r in restarts if not explained(r["at_unix"])]
+    # Whole-service restarts (FastAPI died, OOM, unit restart) write no supervisor log line
+    # but always start a new capture. A capture change not matching a logged restart is one.
+    transitions = []
+    previous_id = None
+    for snapshot in snapshots:
+        capture = _capture(snapshot)
+        if capture is None or not capture.get("capture_id"):
+            continue
+        if previous_id is not None and capture["capture_id"] != previous_id:
+            elapsed = capture.get("elapsed_seconds") if isinstance(capture.get("elapsed_seconds"), (int, float)) else 0
+            transitions.append(snapshot["at_unix"] - elapsed)
+        previous_id = capture["capture_id"]
+    service_restarts = [at for at in transitions
+                        if not any(0 <= at - r["at_unix"] <= RESTART_MATCH_SECONDS for r in restarts)]
+    unexplained_service = [at for at in service_restarts if not explained(at)]
     gates = {}
-    complete = cov["observed_seconds"] >= required_seconds and cov["window_seconds"] >= required_seconds
+    # Snapshots fall up to one interval after the window start and before its end.
+    tolerance = 2 * interval
+    complete = (cov["observed_seconds"] >= required_seconds - tolerance
+                and cov["window_seconds"] >= required_seconds - tolerance)
     gates["duration"] = _gate(
         "PASS" if complete else "INCOMPLETE",
         f"observed {cov['observed_seconds'] / 3600:.2f} h of {required_seconds / 3600:.0f} h required "
@@ -338,9 +372,36 @@ def evaluate(*, snapshots, restarts, deployments, events, faults, since, until,
             # Zero observed drops is only proof for the time actually covered by snapshots.
             status = "PASS" if evidence >= required_seconds * 0.99 else "INCOMPLETE"
         gates["iq_sample_loss"] = _gate(status, detail)
+    expected = totals["expected_samples"]
+    if not expected:
+        gates["acquisition_throughput"] = _gate("NOT_MEASURED", "no capture elapsed time recorded")
+    else:
+        fraction = acquired / expected
+        gates["acquisition_throughput"] = _gate(
+            "PASS" if fraction >= MIN_THROUGHPUT_FRACTION else "FAIL",
+            f"{fraction:.4%} of elapsed x sample rate acquired (minimum {MIN_THROUGHPUT_FRACTION:.0%}); "
+            "a shortfall means samples lost upstream of the application queue")
+    availability = cov["receiver_availability_outside_faults"]
+    if availability is None:
+        gates["receiver_availability"] = _gate("NOT_MEASURED", "no observed time outside fault windows")
+    else:
+        gates["receiver_availability"] = _gate(
+            "PASS" if availability >= MIN_AVAILABILITY else "FAIL",
+            f"receiver live {availability:.3%} of observed time outside declared fault windows "
+            f"(minimum {MIN_AVAILABILITY:.0%}; snapshot resolution)")
+    delivery = totals["delivery"]
+    losses = delivery["rejected"] + delivery["undelivered"] + delivery["unconfirmed"]
+    if not per_capture:
+        gates["delivery_losses"] = _gate("NOT_MEASURED", "no capture counters recorded")
+    else:
+        gates["delivery_losses"] = _gate(
+            "PASS" if losses == 0 else "FAIL",
+            f"{delivery['accepted']:,} accepted, {delivery['rejected']} rejected, {delivery['undelivered']} "
+            f"undelivered, {delivery['unconfirmed']} unconfirmed")
     gates["unexplained_restarts"] = _gate(
-        "PASS" if not unexplained else "FAIL",
-        f"{len(restarts)} receiver restarts, {len(unexplained)} not within "
+        "PASS" if not unexplained and not unexplained_service else "FAIL",
+        f"{len(restarts)} receiver restarts in the supervisor log, {len(service_restarts)} other capture "
+        f"restarts (whole service); {len(unexplained) + len(unexplained_service)} not within "
         f"{RECOVERY_LIMIT_SECONDS // 60} min after a declared fault")
     rss_growth = [g for g in (resources["producer_rss_bytes"]["growth"], resources["backend_rss_bytes"]["growth"])
                   if g is not None]
@@ -402,6 +463,7 @@ def evaluate(*, snapshots, restarts, deployments, events, faults, since, until,
         "resources": resources,
         "restarts": restarts,
         "fault_recoveries": recoveries,
+        "service_restarts_unix": [round(at, 1) for at in service_restarts],
         "deployments": deployments,
         "station_events": [{k: e.get(k) for k in ("at", "kind", "text")} for e in events],
     }
