@@ -61,7 +61,8 @@ else
     info "(stable kanalı ilk kez oluşturuluyor)"
 fi
 if (( ! assume_yes )); then
-    read -r -p "[promote] Bu commit'i Pi'nin izlediği stable kanalına gönder? [e/H] " answer
+    answer=""
+    read -r -p "[promote] Bu commit'i Pi'nin izlediği stable kanalına gönder? [e/H] " answer || true
     [[ "$answer" == [eEyY]* ]] || die "Vazgeçildi."
 fi
 git push "$remote" "$commit:refs/heads/stable"

@@ -89,9 +89,10 @@ if [[ -f "$ROOT/tools/receiver_ready.py" ]]; then
     cp "$ROOT/tools/receiver_ready.py" "$READY_TOOL"
 fi
 
+# Whatever runs now, which can be older than HEAD after a docs-only update.
 was_ready=0 was_backend=0
-receiver_ready "$old" 0 3 && was_ready=1
-backend_ready "$old" 0 && was_backend=1
+receiver_ready "" 0 3 && was_ready=1
+backend_ready "" 0 && was_backend=1
 
 log "Doğrulanıyor: ${old:0:7} -> ${new:0:7}"
 if ! validate_candidate "$new"; then
@@ -206,8 +207,10 @@ ready_command() {
 have_ready_tool() { [[ -n "${NETRADAR_READY_COMMAND:-}" || -f "$READY_TOOL" ]]; }
 
 receiver_ready() {
-    # receiver_ready <commit> <timeout> <settle>: the receiver acquires RF without loss.
-    local commit="$1" timeout="$2" settle="$3" output
+    # receiver_ready <commit|""> <timeout> <settle>: the receiver acquires RF without loss
+    # (and runs <commit> when one is given).
+    local commit="$1" timeout="$2" settle="$3" output expect=()
+    [[ -z "$commit" ]] || expect=(--expect-commit "$commit")
     READY_PROBLEMS=""
     if ! have_ready_tool; then
         wait_healthz "$timeout" "$settle" && return 0
@@ -215,7 +218,7 @@ receiver_ready() {
         return 1
     fi
     service_running || { READY_PROBLEMS="$SERVICE çalışmıyor"; return 1; }
-    if output="$(ready_command --timeout "$timeout" --settle "$settle" --expect-commit "$commit" 2>&1)"; then
+    if output="$(ready_command --timeout "$timeout" --settle "$settle" ${expect[@]+"${expect[@]}"} 2>&1)"; then
         return 0
     fi
     READY_PROBLEMS="${output:-hazır değil}"
@@ -223,8 +226,10 @@ receiver_ready() {
 }
 
 backend_ready() {
-    # backend_ready <commit> <timeout>: the given commit serves the API (receiver may be down).
-    local commit="$1" timeout="$2" output
+    # backend_ready <commit|""> <timeout>: the API answers (from <commit> when given),
+    # even if the receiver is down.
+    local commit="$1" timeout="$2" output expect=()
+    [[ -z "$commit" ]] || expect=(--expect-commit "$commit")
     READY_PROBLEMS=""
     if ! have_ready_tool; then
         wait_healthz "$timeout" 0 && return 0
@@ -232,7 +237,7 @@ backend_ready() {
         return 1
     fi
     service_running || { READY_PROBLEMS="$SERVICE çalışmıyor"; return 1; }
-    if output="$(ready_command --backend-only --timeout "$timeout" --settle 0 --expect-commit "$commit" 2>&1)"; then
+    if output="$(ready_command --backend-only --timeout "$timeout" --settle 0 ${expect[@]+"${expect[@]}"} 2>&1)"; then
         return 0
     fi
     READY_PROBLEMS="${output:-API hazır değil}"

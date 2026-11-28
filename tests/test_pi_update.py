@@ -32,6 +32,7 @@ case "$1" in
     # Receiver-aware fakes: BROKEN takes the API down, NO_IQ only the receiver.
     if [ -f "$PI_REPO/BROKEN" ]; then echo fail > "$FAKE/backend"; else echo ok > "$FAKE/backend"; fi
     if [ -f "$PI_REPO/BROKEN" ] || [ -f "$PI_REPO/NO_IQ" ]; then echo fail > "$FAKE/ready"; else echo ok > "$FAKE/ready"; fi
+    git -C "$PI_REPO" rev-parse HEAD > "$FAKE/running"   # the launcher records HEAD at start
     echo active > "$FAKE/active" ;;
 esac
 """
@@ -48,7 +49,13 @@ exit "$(cat "$FAKE/pip_rc")"
 # Stands in for tools/receiver_ready.py via NETRADAR_READY_COMMAND.
 FAKE_READY = """#!/bin/bash
 echo "$*" >> "$FAKE/ready.log"
-case " $* " in
+expect=""
+while [ $# -gt 0 ]; do
+  [ "$1" = --expect-commit ] && expect="$2"
+  shift
+done
+if [ -n "$expect" ] && [ "$expect" != "$(cat "$FAKE/running")" ]; then exit 1; fi
+case " $(tail -n 1 "$FAKE/ready.log") " in
   *" --backend-only "*) [ "$(cat "$FAKE/backend")" = ok ] ;;
   *) [ "$(cat "$FAKE/ready")" = ok ] ;;
 esac
@@ -85,6 +92,7 @@ class UpdaterFixture(unittest.TestCase):
         self.write(self.dev, "requirements-dev.txt", "numpy\n")
         self.commit_and_push("initial")
         self.git(self.tmp, "clone", "--quiet", str(self.origin), str(self.pi))
+        (self.fake / "running").write_text(self.git(self.pi, "rev-parse", "HEAD") + "\n")
 
         bin_dir = self.fake / "bin"
         _executable(bin_dir / "systemctl", FAKE_SYSTEMCTL)
@@ -366,6 +374,20 @@ class ProductionPolicyTest(UpdaterFixture):
         self.assertNotIn("CORRUPTED", result.stdout)
         self.assertEqual(self.pi_head(), new)
         self.assertIn("Güncelleme tamam", result.stdout)
+
+    def test_rollback_still_works_after_a_docs_only_update_without_restart(self):
+        # Docs-only updates move HEAD without restarting, so the running commit lags HEAD.
+        self.write(self.dev, "docs/NOTES.md", "newer notes\n")
+        docs = self.commit_and_push("docs only")
+        self.assertEqual(self.run_update().returncode, 0)
+        self.assertEqual(self.pi_head(), docs)
+        self.assertEqual(self.restarts(), 0)
+        self.write(self.dev, "NO_IQ", "x\n")
+        self.commit_and_push("receiver regression")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.pi_head(), docs)
+        self.assertEqual(self.history()[-1]["result"], "rolled_back")
 
     def test_broken_api_is_rolled_back_even_if_receiver_was_down(self):
         old = self.pi_head()
