@@ -1,10 +1,19 @@
 """Aircraft state with ordered measurements and independent position age."""
+from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime, timezone
 import time
 
 from netradar.contracts import DecodedEvent
+
+# The browser expires a contact 60 s after its last update; the backend keeps it
+# longer so a reconnecting client still sees recently heard aircraft. Beyond this,
+# a 24/7 station would otherwise accumulate every ICAO it ever heard.
+DEFAULT_RETENTION_SECONDS = 900.0
+DEFAULT_MAX_AIRCRAFT = 4096
+# Sample-clock heads per capture; one capture per receiver start.
+MAX_CAPTURE_CLOCKS = 16
 
 
 def _capture_clock(metadata: dict) -> tuple[str, str, int, int] | None:
@@ -42,14 +51,58 @@ def _compare(incoming: tuple, previous: tuple) -> int | None:
 
 
 class AircraftStore:
+    """Latest state per ICAO, bounded by receipt age and count.
+
+    An aircraft is forgotten ``retention_seconds`` after the backend last received
+    an event for it (monotonic clock), or earlier when more than ``max_aircraft``
+    are tracked (least recently received first). A later event starts it afresh.
+    """
+
     def __init__(self, *, clock: Callable[[], float] = time.monotonic,
-                 wall_clock: Callable[[], float] = time.time):
-        self._aircraft: dict[str, dict] = {}
-        self._measurement_order: dict[tuple[str, str], tuple] = {}
+                 wall_clock: Callable[[], float] = time.time,
+                 retention_seconds: float = DEFAULT_RETENTION_SECONDS,
+                 max_aircraft: int = DEFAULT_MAX_AIRCRAFT):
+        if not isinstance(retention_seconds, (int, float)) or not retention_seconds > 0:
+            raise ValueError("Aircraft retention must be a positive number of seconds")
+        if type(max_aircraft) is not int or max_aircraft < 1:
+            raise ValueError("Aircraft capacity must be a positive integer")
+        # Least recently received first.
+        self._aircraft: OrderedDict[str, dict] = OrderedDict()
+        self._received_at: dict[str, float] = {}
+        self._measurement_order: dict[str, dict[str, tuple]] = {}
         self._position_timing: dict[str, tuple[float, float]] = {}
         self._capture_samples: dict[tuple, int] = {}
         self._clock = clock
         self._wall_clock = wall_clock
+        self.retention_seconds = float(retention_seconds)
+        self.max_aircraft = max_aircraft
+        self.evicted_total = 0
+        # Owners holding their own per-ICAO state (e.g. stream sequences) prune it here.
+        self.on_evict: Callable[[str], None] | None = None
+
+    @property
+    def tracked_count(self) -> int:
+        return len(self._aircraft)
+
+    def _evict(self, icao: str) -> None:
+        del self._aircraft[icao]
+        self._received_at.pop(icao, None)
+        self._measurement_order.pop(icao, None)
+        self._position_timing.pop(icao, None)
+        self.evicted_total += 1
+        if self.on_evict is not None:
+            self.on_evict(icao)
+
+    def expire(self) -> None:
+        """Forget aircraft past the retention age or beyond the capacity."""
+        now = self._clock()
+        while self._aircraft:
+            oldest = next(iter(self._aircraft))
+            if (len(self._aircraft) > self.max_aircraft
+                    or now - self._received_at[oldest] > self.retention_seconds):
+                self._evict(oldest)
+            else:
+                break
 
     @staticmethod
     def _event_slot(event: DecodedEvent) -> str:
@@ -61,14 +114,15 @@ class AircraftStore:
         return event.event_type
 
     def _accept(self, icao: str, key: str, order: tuple, *, strict=False) -> bool:
-        previous = self._measurement_order.get((icao, key))
+        orders = self._measurement_order.setdefault(icao, {})
+        previous = orders.get(key)
         comparison = _compare(order, previous) if previous is not None else 1
         # Coordinates require positive evidence of a newer measurement. Repeated
         # fixes must not reset their age. Legacy unclocked scalar events retain
         # arrival-order behavior without being allowed to replace dated values.
         accepted = comparison == 1 if strict else comparison is None or comparison >= 0
         if accepted:
-            self._measurement_order[icao, key] = order
+            orders[key] = order
         return accepted
 
     def _snapshot_aircraft(self, aircraft: dict) -> dict:
@@ -97,6 +151,8 @@ class AircraftStore:
         if samples:
             key = samples[:3]
             self._capture_samples[key] = max(self._capture_samples.get(key, 0), samples[3])
+            while len(self._capture_samples) > MAX_CAPTURE_CLOCKS:
+                del self._capture_samples[next(iter(self._capture_samples))]
         scalar_fields = (
             'callsign', 'altitude_ft', 'gnss_height_ft',
             'velocity_east_knots', 'velocity_north_knots',
@@ -107,6 +163,8 @@ class AircraftStore:
             ('heading_deg', 'heading_reference'),
             ('vertical_rate_fpm', 'vertical_rate_source'),
         )
+        # Expire first, so an aircraft past retention starts afresh instead of reusing stale state.
+        self.expire()
         aircraft = self._aircraft.setdefault(event.icao, {
             'icao': event.icao,
             **{key: None for key in scalar_fields},
@@ -118,6 +176,9 @@ class AircraftStore:
             'position_received_at_unix_ms': None, 'position_age_ms': None,
             'latest_events': {},
         })
+        self._aircraft.move_to_end(event.icao)
+        self._received_at[event.icao] = self._clock()
+        self.expire()
         # This is latest-received raw history, including rejected old fixes.
         # position_event separately identifies the accepted coordinate pair.
         aircraft['latest_events'][self._event_slot(event)] = deepcopy(payload)
@@ -157,4 +218,5 @@ class AircraftStore:
 
     def snapshot(self) -> list[dict]:
         """Position age is recalculated even when no new messages arrive."""
+        self.expire()
         return [self._snapshot_aircraft(self._aircraft[icao]) for icao in sorted(self._aircraft)]

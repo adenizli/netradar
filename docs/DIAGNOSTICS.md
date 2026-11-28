@@ -39,6 +39,9 @@ be null when unavailable. Acquisition, DSP and decoder counters describe the
 capture, with `source` identifying RF, replay or synthetic input.
 `backend.accepted` and `backend.rejected` count aircraft ingestion HTTP outcomes
 over the backend process lifetime, independently of producer delivery attempts.
+`backend.aircraft_tracked` is the number of aircraft the backend currently holds
+and `backend.aircraft_evicted` counts aircraft forgotten since the backend started,
+either 15 minutes after their last received event or beyond the 4,096-aircraft cap.
 
 `queue` exposes nullable depth, capacity and high watermark in chunks, current
 `fill_ratio`, and capture-wide `drop_fraction` and `dropped_samples_per_second`.

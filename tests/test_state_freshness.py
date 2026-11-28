@@ -181,3 +181,96 @@ class ClockEdgeCaseTest(unittest.TestCase):
         result=decoder.decode(even)[0]
         self.assertEqual(result.observed_at_unix_ms,2000)
         self.assertEqual(result.raw_frame,odd.hex)
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def callsign(icao, observed=1000):
+    return DecodedEvent(icao=icao, event_type='identification',
+                        fields={'callsign': 'TEST123'}, observed_at_unix_ms=observed)
+
+
+class RetentionTest(unittest.TestCase):
+    """A 24/7 backend must not keep every ICAO it ever heard."""
+
+    def test_aircraft_is_forgotten_after_retention_since_last_receipt(self):
+        clock = _Clock()
+        store = AircraftStore(clock=clock, retention_seconds=60)
+        store.apply(callsign('AAA001'))
+        clock.now += 50
+        store.apply(callsign('BBB002'))
+        clock.now += 20  # AAA001 last received 70 s ago, BBB002 20 s ago
+        self.assertEqual([a['icao'] for a in store.snapshot()], ['BBB002'])
+        self.assertEqual(store.evicted_total, 1)
+        self.assertEqual(store.tracked_count, 1)
+
+    def test_new_event_refreshes_retention(self):
+        clock = _Clock()
+        store = AircraftStore(clock=clock, retention_seconds=60)
+        store.apply(callsign('AAA001', 1000))
+        clock.now += 50
+        store.apply(callsign('AAA001', 2000))
+        clock.now += 50
+        self.assertEqual([a['icao'] for a in store.snapshot()], ['AAA001'])
+        self.assertEqual(store.evicted_total, 0)
+
+    def test_capacity_evicts_least_recently_received(self):
+        clock = _Clock()
+        store = AircraftStore(clock=clock, max_aircraft=2)
+        for icao in ('AAA001', 'BBB002'):
+            store.apply(callsign(icao))
+            clock.now += 1
+        store.apply(callsign('AAA001', 2000))  # AAA001 is now the most recent
+        clock.now += 1
+        store.apply(callsign('CCC003'))
+        self.assertEqual([a['icao'] for a in store.snapshot()], ['AAA001', 'CCC003'])
+        self.assertEqual(store.evicted_total, 1)
+
+    def test_reappearing_aircraft_starts_fresh_without_stale_ordering(self):
+        clock = _Clock()
+        store = AircraftStore(clock=clock, retention_seconds=60)
+        store.apply(position(5000, latitude=42.0, sample=500))
+        clock.now += 61
+        # A new capture's fix with an earlier wall time is accepted after the old state expired.
+        data = store.apply(position(4000, latitude=40.0, sample=1, capture='capture-B'))['data']
+        self.assertEqual(data['latitude'], 40.0)
+        self.assertEqual(data['position_revision'], 1)
+        self.assertEqual(store.evicted_total, 1)
+
+    def test_eviction_notifies_owner_and_clears_per_aircraft_state(self):
+        clock = _Clock()
+        store = AircraftStore(clock=clock, retention_seconds=10)
+        forgotten = []
+        store.on_evict = forgotten.append
+        store.apply(position(1000))
+        clock.now += 11
+        store.expire()
+        self.assertEqual(forgotten, ['ABC123'])
+        self.assertEqual(store._measurement_order, {})
+        self.assertEqual(store._position_timing, {})
+        self.assertEqual(store._received_at, {})
+
+    def test_memory_stays_bounded_over_many_unique_aircraft(self):
+        clock = _Clock()
+        store = AircraftStore(clock=clock, retention_seconds=900, max_aircraft=100)
+        for n in range(5000):
+            event = position(1000 + n, sample=n, capture=f'capture-{n // 250}')
+            store.apply(replace(event, icao=f'{n:06X}'))
+            clock.now += 0.5
+        self.assertLessEqual(store.tracked_count, 100)
+        self.assertLessEqual(len(store._measurement_order), 100)
+        self.assertLessEqual(len(store._position_timing), 100)
+        self.assertLessEqual(len(store._capture_samples), 16)
+        self.assertEqual(store.evicted_total, 4900)
+
+    def test_invalid_bounds(self):
+        for kwargs in ({'retention_seconds': 0}, {'retention_seconds': -1},
+                       {'max_aircraft': 0}, {'max_aircraft': 1.5}):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                AircraftStore(**kwargs)

@@ -153,7 +153,7 @@ class Diagnostics:
         last = stage["last_activity_elapsed_seconds"]
         return last is not None and capture["elapsed_seconds"] - last + age < STALE_SECONDS
 
-    def report(self, backend_resources, subscriber_count):
+    def report(self, backend_resources, subscriber_count, aircraft=None):
         age = capture = producer = last_iq = last_crc = None
         queue = dict.fromkeys(("depth", "capacity", "high_watermark", "fill_ratio",
                                "drop_fraction", "dropped_samples_per_second"))
@@ -184,7 +184,11 @@ class Diagnostics:
             "capture": capture,
             "resources": {"producer": producer, "backend": backend_resources},
             "queue": queue,
-            "backend": {"accepted": self.accepted, "rejected": self.rejected, "subscriber_count": subscriber_count},
+            "backend": {
+                "accepted": self.accepted, "rejected": self.rejected, "subscriber_count": subscriber_count,
+                "aircraft_tracked": None if aircraft is None else aircraft["tracked"],
+                "aircraft_evicted": None if aircraft is None else aircraft["evicted"],
+            },
             "retained_captures": list(reversed(self._retained.values())),
         }
 
@@ -203,6 +207,8 @@ def prometheus(report):
     for status in ("accepted", "rejected"):
         metric(f"backend_events_{status}_total", report["backend"][status], "counter")
     metric("backend_subscribers", report["backend"]["subscriber_count"])
+    metric("backend_aircraft_tracked", report["backend"].get("aircraft_tracked"))
+    metric("backend_aircraft_evicted_total", report["backend"].get("aircraft_evicted"), "counter")
     metric("producer_heartbeat_age_seconds", report["heartbeat_age_seconds"])
     for process, resources in report["resources"].items():
         if resources is None:

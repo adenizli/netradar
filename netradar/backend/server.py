@@ -70,7 +70,10 @@ def create_app(*, service: TrafficService | None = None,
 
     async def diagnostic_report(request):
         resources = await asyncio.to_thread(process_resources)
-        return request.app.state.diagnostics.report(resources, request.app.state.traffic.subscriber_count)
+        traffic = request.app.state.traffic
+        traffic.store.expire()
+        aircraft = {"tracked": traffic.store.tracked_count, "evicted": traffic.store.evicted_total}
+        return request.app.state.diagnostics.report(resources, traffic.subscriber_count, aircraft)
 
     @app.get("/api/diagnostics")
     async def diagnostic_snapshot(request: Request, response: Response):

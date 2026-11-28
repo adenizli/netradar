@@ -165,6 +165,16 @@ olay tipi, şema, koordinat, ölçüm saati veya sonlu olmayan sayı **422** dö
 uçak hafızası değişmez. WebSocket veri giriş kanalı değildir; oraya istemci
 mesajı göndermek **1008** ile kapatılır.
 
+Uçak hafızası sınırlıdır: backend bir uçak için son olayı aldıktan **15 dakika**
+sonra (monotonik saat) o uçağı unutur; aynı anda en fazla **4096** uçak tutulur ve
+fazlası en uzun süredir olay gelmeyenden başlayarak silinir. Tarayıcı bir temasın
+süresini zaten 60 saniyede doldurur; bu sınır, 7/24 çalışan istasyonda duyulan her
+ICAO'nun bellekte birikmesini önler. Unutulan uçak yeni bir olayla sıfırdan başlar
+(eski sıralama veya konum yaşı taşınmaz). Anlık sayılar `GET /api/diagnostics`
+içinde `backend.aircraft_tracked` / `backend.aircraft_evicted`, `/metrics` içinde
+`netradar_backend_aircraft_tracked` ve `netradar_backend_aircraft_evicted_total`
+olarak görünür; ICAO adresi etiket olarak kullanılmaz.
+
 ## 6. Yavaş/kopmuş istemciler
 
 Her WebSocket'in 256 mesajlık ayrı kuyruğu vardır. Yayın sırasında ağ beklenmez.

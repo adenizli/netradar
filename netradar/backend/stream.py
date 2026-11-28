@@ -35,6 +35,10 @@ class TrafficService:
         self.stream_id = uuid4().hex
         self._sequence = 0
         self._aircraft_sequences: dict[str, int] = {}
+        self.store.on_evict = self._forget_aircraft
+
+    def _forget_aircraft(self, icao: str) -> None:
+        self._aircraft_sequences.pop(icao, None)
 
     def _check_loop(self):
         loop = asyncio.get_running_loop()
