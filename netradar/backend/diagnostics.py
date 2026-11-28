@@ -1,5 +1,9 @@
 """Bounded, owner-loop diagnostics and Prometheus exposition."""
 from collections import OrderedDict
+import json
+import os
+from pathlib import Path
+import re
 import time
 
 from netradar.metrics import ACQUISITION_LATENCIES, STAGE_COUNTERS, _LATENCY_BOUNDS_NS
@@ -8,6 +12,55 @@ MAX_BODY_BYTES = 64 * 1024
 STALE_SECONDS = 5
 RETAINED_CAPTURES = 8
 _LEGACY_MISSING_COUNTERS = {"acquisition": {"queue_drop_events"}, "delivery": {"undelivered", "unconfirmed"}}
+
+
+SUPERVISOR_MODES = frozenset(("service", "pi"))
+SUPERVISOR_STATES = frozenset(("running", "backoff", "stopped", "stopping"))
+_SUPERVISOR_INTEGERS = (
+    "launcher_pid", "sdr_pid", "restarts_total", "consecutive_failures", "last_exit_code",
+    "last_run_seconds", "restart_delay_seconds", "updated_at_unix",
+)
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_REF = re.compile(r"[A-Za-z0-9._/-]{1,64}")
+
+
+def build_info(environ=os.environ):
+    """Running revision as exported by the launcher; unknown values stay explicit."""
+    commit = environ.get("NETRADAR_BUILD_COMMIT", "")
+    ref = environ.get("NETRADAR_BUILD_REF", "")
+    dirty = environ.get("NETRADAR_BUILD_DIRTY")
+    return {
+        "commit": commit if _COMMIT.fullmatch(commit) else None,
+        "ref": ref if _REF.fullmatch(ref) else None,
+        "dirty": {"0": False, "1": True}.get(dirty),
+    }
+
+
+def read_supervisor_status(path, *, launcher_pid=None):
+    """The SDR supervisor's status file, or None when absent, invalid or not our launcher's.
+
+    ``launcher_pid`` is the backend's parent; a file left behind by a different
+    launcher (or a manually started backend) is ignored rather than reported.
+    """
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as file:
+            raw = file.read(4097)
+        status = json.loads(raw) if len(raw) <= 4096 else None
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(status, dict) or status.get("mode") not in SUPERVISOR_MODES
+            or status.get("state") not in SUPERVISOR_STATES):
+        return None
+    for key in _SUPERVISOR_INTEGERS:
+        value = status.get(key)
+        if value is not None and (type(value) is not int or value < 0 and key != "last_exit_code"):
+            return None
+    if launcher_pid is not None and status.get("launcher_pid") != launcher_pid:
+        return None
+    return {"mode": status["mode"], "state": status["state"],
+            **{key: status.get(key) for key in _SUPERVISOR_INTEGERS}}
 
 
 def validate_capture(capture):
@@ -153,7 +206,8 @@ class Diagnostics:
         last = stage["last_activity_elapsed_seconds"]
         return last is not None and capture["elapsed_seconds"] - last + age < STALE_SECONDS
 
-    def report(self, backend_resources, subscriber_count):
+    def report(self, backend_resources, subscriber_count, aircraft=None, *,
+               build=None, supervisor=None):
         age = capture = producer = last_iq = last_crc = None
         queue = dict.fromkeys(("depth", "capacity", "high_watermark", "fill_ratio",
                                "drop_fraction", "dropped_samples_per_second"))
@@ -184,7 +238,14 @@ class Diagnostics:
             "capture": capture,
             "resources": {"producer": producer, "backend": backend_resources},
             "queue": queue,
-            "backend": {"accepted": self.accepted, "rejected": self.rejected, "subscriber_count": subscriber_count},
+            "backend": {
+                "accepted": self.accepted, "rejected": self.rejected, "subscriber_count": subscriber_count,
+                "aircraft_tracked": None if aircraft is None else aircraft["tracked"],
+                "aircraft_evicted": None if aircraft is None else aircraft["evicted"],
+                "uptime_seconds": self._clock() - self._created,
+            },
+            "build": build,
+            "supervisor": supervisor,
             "retained_captures": list(reversed(self._retained.values())),
         }
 
@@ -203,6 +264,21 @@ def prometheus(report):
     for status in ("accepted", "rejected"):
         metric(f"backend_events_{status}_total", report["backend"][status], "counter")
     metric("backend_subscribers", report["backend"]["subscriber_count"])
+    metric("backend_uptime_seconds", report["backend"].get("uptime_seconds"))
+    if (build := report.get("build")) is not None:
+        build_labels = ",".join(
+            f'{key}="{value}"' for key, value in (
+                ("commit", build["commit"] or "unknown"), ("ref", build["ref"] or "unknown"),
+                ("dirty", {True: "1", False: "0"}.get(build["dirty"], "unknown")),
+            )
+        )
+        metric("build_info", 1, labels=f"{{{build_labels}}}")
+    if (supervisor := report.get("supervisor")) is not None:
+        metric("supervisor_state", 1, labels=f'{{state="{supervisor["state"]}"}}')
+        metric("receiver_restarts_total", supervisor["restarts_total"], "counter")
+        metric("receiver_consecutive_failures", supervisor["consecutive_failures"])
+    metric("backend_aircraft_tracked", report["backend"].get("aircraft_tracked"))
+    metric("backend_aircraft_evicted_total", report["backend"].get("aircraft_evicted"), "counter")
     metric("producer_heartbeat_age_seconds", report["heartbeat_age_seconds"])
     for process, resources in report["resources"].items():
         if resources is None:

@@ -82,6 +82,19 @@ class StreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["position_age_ms"], 45000)
         await service.close()
 
+    async def test_evicted_aircraft_releases_stream_sequence(self):
+        now = [0.0]
+        service = TrafficService(store=AircraftStore(clock=lambda: now[0], retention_seconds=60))
+        await service.ingest(position())
+        await service.ingest(replace(position(), icao="DEF456"))
+        self.assertEqual(set(service._aircraft_sequences), {"ABC123", "DEF456"})
+        now[0] = 61
+        self.assertEqual(await service.snapshot(), [])
+        self.assertEqual(service._aircraft_sequences, {})
+        update = await service.ingest(position(2000))
+        self.assertEqual(update["data"]["stream_sequence"], 3)  # the stream sequence keeps counting
+        self.assertEqual(service.store.evicted_total, 2)
+
     async def test_other_thread_cannot_mutate_service(self):
         service = TrafficService()
         await service.snapshot()

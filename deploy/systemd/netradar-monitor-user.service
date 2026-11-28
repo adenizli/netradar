@@ -1,0 +1,19 @@
+# NetRadar station monitor as a *user* service: the fallback used by
+# `bash scripts/pi_install_service.sh --user-only` when sudo is not available.
+# `--system` (with sudo) replaces it by the system unit netradar-monitor.service,
+# which can also observe early boot and late shutdown. Never run both.
+[Unit]
+Description=NetRadar station monitor (user fallback: power, network, receiver events, metrics history)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+# System Python and standard library only: keeps logging even if the venv breaks.
+ExecStart=/usr/bin/python3 "@ROOT@/tools/station_monitor.py" --log-dir "@LOGDIR@"
+TimeoutStopSec=15
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

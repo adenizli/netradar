@@ -16,6 +16,9 @@ The Pi has no real-time clock, so after a power cut its clock is wrong until NTP
 Events are held with monotonic timestamps until the clock is synchronized and then written
 with corrected times (or written with a warning after CLOCK_WAIT_SECONDS).
 
+It also keeps a bounded receiver metrics history (one snapshot per minute in
+<log dir>/metrics/, see tools/metrics_history.py) for long-term trends and soak reports.
+
 Usage:
     python3 tools/station_monitor.py --log-dir ~/netradar-logs          # run (systemd)
     python3 tools/station_monitor.py --log-dir ~/netradar-logs --report # print the report
@@ -34,6 +37,11 @@ import socket
 import subprocess
 import sys
 import time
+
+try:  # run as tools/station_monitor.py by systemd, or imported as tools.station_monitor
+    from tools import metrics_history
+except ImportError:  # pragma: no cover - script mode puts tools/ itself on sys.path
+    import metrics_history
 
 INTERVAL_SECONDS = 30
 DOWN_CONFIRMATIONS = 2          # consecutive failed checks before an outage is declared
@@ -205,7 +213,9 @@ class SystemProbe:
 # ---------------------------------------------------------------- the monitor
 
 class StationMonitor:
-    def __init__(self, log_dir: Path, probe, *, clock=time.time, monotonic=time.monotonic):
+    def __init__(self, log_dir: Path, probe, *, clock=time.time, monotonic=time.monotonic,
+                 recorder=None):
+        self.recorder = recorder              # optional metrics_history.MetricsRecorder
         self.dir = Path(log_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.probe, self.clock, self.monotonic = probe, clock, monotonic
@@ -377,6 +387,11 @@ class StationMonitor:
                         {"ok": "İşlemci yavaşlatması bitti", "slow": "İşlemci yavaşlatıldı (ısı veya voltaj)"},
                         emoji_down="🌡️")
         self._track("receiver", self.probe.receiver(), RECEIVER_TEXT)
+        if self.recorder is not None:
+            try:
+                self.recorder.maybe_record(boot_id=self.probe.boot_id(), clock_synced=self.synced)
+            except Exception as exc:  # the event log must keep running without the history
+                print(f"station_monitor: metrics snapshot failed: {exc!r}", file=sys.stderr, flush=True)
         waited = self.monotonic() - self.started_mono
         if self.boot_event is not None:
             network_settled = (self.first_network_ok_uptime is not None
@@ -474,11 +489,23 @@ def main(argv=None) -> int:
     parser.add_argument("--report", action="store_true", help="Print the report and exit")
     parser.add_argument("--days", type=int, default=REPORT_DAYS)
     parser.add_argument("--interval", type=float, default=INTERVAL_SECONDS)
+    parser.add_argument("--no-metrics", action="store_true", help="Do not keep the metrics history")
+    parser.add_argument("--metrics-interval", type=float, default=metrics_history.DEFAULT_INTERVAL_SECONDS)
+    parser.add_argument("--metrics-max-days", type=int, default=metrics_history.DEFAULT_MAX_DAYS)
+    parser.add_argument("--metrics-max-mb", type=float,
+                        default=metrics_history.DEFAULT_MAX_BYTES / (1024 * 1024))
     args = parser.parse_args(argv)
     if args.report:
         print(build_report(load_events(args.log_dir), days=args.days))
         return 0
-    monitor = StationMonitor(args.log_dir, SystemProbe())
+    recorder = None
+    if not args.no_metrics:
+        recorder = metrics_history.MetricsRecorder(
+            metrics_history.directory_for(args.log_dir), fetch_json=metrics_history.fetch_json_url,
+            interval=args.metrics_interval, max_days=args.metrics_max_days,
+            max_bytes=int(args.metrics_max_mb * 1024 * 1024),
+        )
+    monitor = StationMonitor(args.log_dir, SystemProbe(), recorder=recorder)
     stopping = False
 
     def on_term(signum, frame):
@@ -487,8 +514,8 @@ def main(argv=None) -> int:
 
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
-    own_file = Path(__file__).resolve()
-    own_mtime = own_file.stat().st_mtime
+    own_files = (Path(__file__).resolve(), Path(metrics_history.__file__).resolve())
+    own_mtimes = [path.stat().st_mtime for path in own_files]
     code_updated = False
     monitor.start()
     while not stopping:
@@ -504,7 +531,7 @@ def main(argv=None) -> int:
         try:
             # The auto-updater cannot restart this system service; exit so systemd restarts
             # it (Restart=always) with the new code.
-            code_updated = own_file.stat().st_mtime != own_mtime
+            code_updated = [path.stat().st_mtime for path in own_files] != own_mtimes
         except OSError:
             code_updated = False
         stopping = stopping or code_updated

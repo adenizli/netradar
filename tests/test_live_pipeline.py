@@ -303,6 +303,22 @@ if {idle!r}:
                 process.kill()
             process.communicate()
 
+    def test_silent_receiver_fails_after_stall_timeout_and_is_reaped(self):
+        path = self.paced_executable(1, idle=True)
+        report = self.directory / "stall-metrics.json"
+        started = time.monotonic()
+        result = subprocess.run(self.live_command(
+            path, "--source", "synthetic", "--stall-timeout-seconds", "3", "--metrics-json", str(report),
+        ), cwd=ROOT, capture_output=True, text=True, timeout=20)
+        self.assertLess(time.monotonic() - started, 20)  # not the fake's 60 s idle period
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("produced no IQ samples", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 7)  # frames before the stall still decoded
+        snapshot = json.loads(report.read_text())
+        self.assertEqual(snapshot["run_status"], "failed")
+        self.assert_receiver_reaped()
+
     def test_live_device_startup_failure_is_actionable(self):
         path = self.fake_executable(fail=True)
         result = subprocess.run(self.live_command(path), cwd=ROOT, capture_output=True,

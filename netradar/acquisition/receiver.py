@@ -261,6 +261,7 @@ class _ReaderState:
         self.dropped = 0
         self.limit_reached = False
         self.error: BaseException | None = None
+        self.last_data: float | None = None  # monotonic time of the latest IQ bytes
 
 
 def _rtl_sdr_command(
@@ -303,6 +304,7 @@ def stream_rtlsdr(
     queue_max_chunks: int = 64,
     metrics: FunnelMetrics | None = None,
     check_consumer=None,
+    stall_timeout_s: float | None = None,
 ) -> Iterator[IqChunk]:
     """Stream live IQ from the ``rtl_sdr`` CLI (apt package ``rtl-sdr``).
 
@@ -315,7 +317,13 @@ def stream_rtlsdr(
     forward by the dropped amount -- see the module docstring. DSP must not
     stitch its overlap buffer across such a gap.
 
-    The process is started on the first ``next()``. If rtl_sdr exits before
+    ``stall_timeout_s`` bounds how long the stream may go without any IQ bytes
+while rtl_sdr is still running (a stalled USB transfer or an unplugged
+dongle can leave rtl_sdr alive with a silent pipe). When it elapses,
+``RuntimeError`` is raised and rtl_sdr is terminated, so a supervisor can
+restart the receiver instead of waiting forever. ``None`` disables it.
+
+The process is started on the first ``next()``. If rtl_sdr exits before
     producing any samples (no device, device busy, DVB driver bound), or exits
     with an error later, ``RuntimeError`` is raised with its last stderr lines.
     Closing the generator (``break`` in a for loop, ``close()``, an exception,
@@ -333,6 +341,10 @@ def stream_rtlsdr(
         raise ValueError("ppm must be an integer and device_index a nonnegative integer")
     if gain_db is not None and (type(gain_db) not in (float, int) or not math.isfinite(gain_db)):
         raise ValueError("gain_db must be finite or None for automatic gain")
+    if stall_timeout_s is not None and (
+        type(stall_timeout_s) not in (float, int) or not math.isfinite(stall_timeout_s) or stall_timeout_s <= 0
+    ):
+        raise ValueError("stall_timeout_s must be a positive number of seconds or None")
     if not rtl_sdr_cmd or (not isinstance(rtl_sdr_cmd, str) and
                           any(not isinstance(part, str) or not part for part in rtl_sdr_cmd)):
         raise ValueError("rtl_sdr_cmd must name an executable")
@@ -360,6 +372,7 @@ def stream_rtlsdr(
         queue_max_chunks=queue_max_chunks,
         metrics=metrics,
         check_consumer=check_consumer,
+        stall_timeout_s=stall_timeout_s,
     )
 
 
@@ -390,6 +403,7 @@ def _pump_samples(stdout, block_bytes, limit_bytes, chunks, stop, done, state, m
                 break
             n = len(data) // 2
             state.received += n
+            state.last_data = time.monotonic()
             try:
                 chunks.put_nowait((index, data))
             except queue.Full:
@@ -457,7 +471,7 @@ def _rtl_sdr_error(cmd, message: str, tail) -> RuntimeError:
 
 
 def _stream(cmd, *, sample_rate_hz, center_frequency_hz, chunk_samples, max_samples, stats,
-            queue_max_chunks, metrics, check_consumer):
+            queue_max_chunks, metrics, check_consumer, stall_timeout_s=None):
     chunks = (queue.Queue(queue_max_chunks) if metrics is None
               else _ObservedQueue(queue_max_chunks, metrics))
     stop = threading.Event()
@@ -513,6 +527,16 @@ def _stream(cmd, *, sample_rate_hz, center_frequency_hz, chunk_samples, max_samp
             except queue.Empty:
                 if reader_done.is_set() and chunks.empty():
                     break
+                if stall_timeout_s is not None:
+                    last = state.last_data if state.last_data is not None else t_start
+                    silent = time.monotonic() - last
+                    if silent > stall_timeout_s:
+                        raise _rtl_sdr_error(
+                            cmd,
+                            f"produced no IQ samples for {silent:.1f} s while still running "
+                            "(USB stall or dongle disconnected?); stopping so the receiver restarts.",
+                            stderr_tail,
+                        )
                 continue
             chunk = IqChunk(data, start, sample_rate_hz, center_frequency_hz)
             stats.samples_emitted += chunk.sample_count

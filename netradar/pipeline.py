@@ -145,6 +145,8 @@ def main() -> None:
     parser.add_argument("--device-index", type=int, default=0)
     parser.add_argument("--max-samples", type=int, help="Stop live acquisition after N complex samples")
     parser.add_argument("--queue-max-chunks", type=int, default=64)
+    parser.add_argument("--stall-timeout-seconds", type=_positive_seconds, default=10.0,
+                        help="Live RTL-SDR: fail after this long without IQ bytes so a supervisor restarts it")
     parser.add_argument("--rtl-sdr-command", default="rtl_sdr", help="RTL executable path")
     parser.add_argument("--backend-url", help="Send full decoded events directly to FastAPI instead of stdout")
     parser.add_argument("--delivery-max-events", type=_positive_count, default=256,
@@ -243,6 +245,7 @@ def main() -> None:
                     max_samples=args.max_samples, queue_max_chunks=args.queue_max_chunks,
                     rtl_sdr_cmd=args.rtl_sdr_command, stats=stats, metrics=metrics,
                     check_consumer=check_consumer if delivery is not None else None,
+                    stall_timeout_s=args.stall_timeout_seconds,
                 )
             else:
                 source = args.source or replay_source(args.iq)
