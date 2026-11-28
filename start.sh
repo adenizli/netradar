@@ -43,9 +43,79 @@ stop_pi() {
     fi
 }
 
+mono_now() {
+    # Seconds since boot: unaffected by NTP steps on a Pi without an RTC.
+    local up=""
+    if [[ -r /proc/uptime ]] && read -r up _ < /proc/uptime 2>/dev/null; then
+        printf '%s\n' "${up%%.*}"
+    else
+        printf '%s\n' "$SECONDS"
+    fi
+}
+
+json_or_null() { [[ -n "${1:-}" ]] && printf '%s' "$1" || printf 'null'; }
+
+write_supervisor_status() {
+    # Runtime state of the SDR supervisor for /api/diagnostics; replaced atomically.
+    local state="$1" delay="${2:-}" tmp="$SUPERVISOR_STATUS.tmp"
+    printf '{"schema_version":"1.0","mode":"%s","state":"%s","launcher_pid":%d,"sdr_pid":%s,"restarts_total":%d,"consecutive_failures":%d,"last_exit_code":%s,"last_run_seconds":%s,"restart_delay_seconds":%s,"updated_at_unix":%d}\n' \
+        "$SUPERVISOR_MODE" "$state" "$$" "$(json_or_null "${SDR_PID:-}")" "$RESTARTS" "$CONSECUTIVE" \
+        "$(json_or_null "${LAST_RC:-}")" "$(json_or_null "${LAST_RUN:-}")" "$(json_or_null "$delay")" \
+        "$(date +%s)" > "$tmp" 2>/dev/null && mv -f "$tmp" "$SUPERVISOR_STATUS" 2>/dev/null || true
+}
+
+record_restart() {
+    # Persistent, size-capped history of receiver exits (survives reboots).
+    local delay="$1" ledger="$STATE_DIR/receiver-restarts.jsonl" boot="" size=0
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    [[ ! -r /proc/sys/kernel/random/boot_id ]] || read -r boot < /proc/sys/kernel/random/boot_id || true
+    [[ ! -f "$ledger" ]] || size="$(wc -c < "$ledger" | tr -d ' ')"
+    if (( size > 262144 )); then mv -f "$ledger" "$ledger.1" 2>/dev/null || true; fi
+    printf '{"at_unix":%d,"uptime_seconds":%d,"boot_id":"%s","commit":"%s","exit_code":%d,"run_seconds":%d,"consecutive_failures":%d,"restart_delay_seconds":%d}\n' \
+        "$(date +%s)" "$(mono_now)" "$boot" "${NETRADAR_BUILD_COMMIT:-unknown}" "$LAST_RC" "$LAST_RUN" \
+        "$CONSECUTIVE" "$delay" >> "$ledger" 2>/dev/null || true
+}
+
+reap_group() {
+    # The pipeline leads its own process group (setsid); never leave rtl_sdr behind.
+    local pgid="$1" attempt
+    kill -0 -- "-$pgid" 2>/dev/null || return 0
+    kill -TERM -- "-$pgid" 2>/dev/null || true
+    for ((attempt = 0; attempt < 25; attempt++)); do
+        kill -0 -- "-$pgid" 2>/dev/null || return 0
+        sleep 0.2
+    done
+    kill -KILL -- "-$pgid" 2>/dev/null || true
+}
+
+start_sdr() {
+    info "1090 MHz RTL-SDR alıcısı başlatılıyor..."
+    # Isolate the subprocess group so rtl_sdr also stops at shutdown.
+    setsid .venv/bin/python -m netradar.pipeline --rtl-sdr \
+        --gain-db "${NETRADAR_GAIN_DB:-35}" --backend-url "$BACKEND" --diagnostics &
+    SDR_PID=$!
+    SDR_STARTED="$(mono_now)"
+    write_supervisor_status running
+}
+
+schedule_restart() {
+    # Bounded exponential backoff; a run longer than HEALTHY_RUN resets it.
+    local delay="$RESTART_BASE" i
+    if (( LAST_RUN >= HEALTHY_RUN )); then CONSECUTIVE=0; fi
+    CONSECUTIVE=$((CONSECUTIVE + 1))
+    RESTARTS=$((RESTARTS + 1))
+    for ((i = 1; i < CONSECUTIVE && delay < RESTART_MAX; i++)); do delay=$((delay * 2)); done
+    if (( delay > RESTART_MAX )); then delay=$RESTART_MAX; fi
+    RESTART_IN=$delay
+    record_restart "$delay"
+    write_supervisor_status backoff "$delay"
+    info "SDR pipeline kapandı (çıkış kodu $LAST_RC, ${LAST_RUN} s çalıştı); ${delay} s sonra yeniden başlatılacak (ardışık hata: $CONSECUTIVE, toplam: $RESTARTS)."
+}
+
 cleanup_pi() {
     trap - EXIT INT TERM HUP
     info "Pi servisleri kapatılıyor..."
+    [[ -z "${SUPERVISOR_STATUS:-}" ]] || write_supervisor_status stopping
     if [[ -n "${SDR_PID:-}" ]]; then
         kill -INT -- "-$SDR_PID" 2>/dev/null || kill -TERM "$SDR_PID" 2>/dev/null || true
         # Leave the API available through RTL cleanup and the producer's 10-second drain.
@@ -86,6 +156,14 @@ run_pi() {
     fi
     printf '%s\n' "$$" > "$PI_STATE/pid"
     printf '%s\n' "$NETRADAR_SESSION_ID" > "$PI_STATE/session"
+    SUPERVISOR_MODE="${1:-pi}"
+    SUPERVISOR_STATUS="$RUNTIME/supervisor.json"
+    STATE_DIR="${NETRADAR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/netradar}"
+    RESTART_BASE="${NETRADAR_RESTART_BASE_SECONDS:-5}"
+    RESTART_MAX="${NETRADAR_RESTART_MAX_SECONDS:-300}"
+    HEALTHY_RUN="${NETRADAR_HEALTHY_RUN_SECONDS:-300}"
+    RESTARTS=0 CONSECUTIVE=0 RESTART_IN="" SDR_PID="" LAST_RC="" LAST_RUN=""
+    rm -f "$SUPERVISOR_STATUS"
     trap cleanup_pi EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
@@ -100,6 +178,14 @@ run_pi() {
     fi
     curl --fail --silent "$BACKEND/healthz" >/dev/null 2>&1 &&
         die "8000 portunda bir backend zaten çalışıyor."
+    # Running revision, reported by /api/diagnostics and /metrics.
+    NETRADAR_BUILD_COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+    NETRADAR_BUILD_REF="$(git -C "$ROOT" symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached)"
+    NETRADAR_BUILD_DIRTY=0
+    [[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null || true)" ]] ||
+        NETRADAR_BUILD_DIRTY=1
+    export NETRADAR_BUILD_COMMIT NETRADAR_BUILD_REF NETRADAR_BUILD_DIRTY
+    export NETRADAR_SUPERVISOR_STATUS="$SUPERVISOR_STATUS"
     info "FastAPI başlatılıyor (Pi localhost; erişim SSH tüneliyle)..."
     NETRADAR_EXPECT_RECEIVER=1 .venv/bin/python -m uvicorn netradar.backend.server:app \
         --host 127.0.0.1 --port 8000 --workers 1 --no-proxy-headers &
@@ -111,20 +197,32 @@ run_pi() {
         sleep 0.3
     done
     ready "$BACKEND/healthz" || die "Backend sağlık kontrolü başarısız."
-    info "1090 MHz RTL-SDR alıcısı başlatılıyor..."
-    # Isolate the subprocess group so rtl_sdr also stops at shutdown.
-    setsid .venv/bin/python -m netradar.pipeline --rtl-sdr \
-        --gain-db "${NETRADAR_GAIN_DB:-35}" --backend-url "$BACKEND" --diagnostics &
-    SDR_PID=$!
+    start_sdr
+    # Service mode supervises the SDR pipeline itself: FastAPI stays up (so the
+    # failure stays visible in /api/diagnostics) and only the pipeline restarts,
+    # with bounded backoff. systemd restarts the whole unit if FastAPI dies.
     while :; do
         kill -0 "$API_PID" 2>/dev/null || die "Backend beklenmedik şekilde kapandı."
         if [[ -n "$SDR_PID" ]] && ! kill -0 "$SDR_PID" 2>/dev/null; then
-            wait "$SDR_PID" 2>/dev/null || true
+            LAST_RC=0
+            wait "$SDR_PID" 2>/dev/null || LAST_RC=$?
+            LAST_RUN=$(( $(mono_now) - SDR_STARTED ))
+            reap_group "$SDR_PID"
             SDR_PID=""
-            if [[ "${1:-}" == "service" ]]; then
-                die "SDR pipeline kapandı; servis yeniden deneyecek."
+            if [[ "$SUPERVISOR_MODE" == "service" ]]; then
+                schedule_restart
+            else
+                write_supervisor_status stopped
+                info "SDR pipeline kapandı. Backend tanılama için açık kalacak."
             fi
-            info "SDR pipeline kapandı. Backend tanılama için açık kalacak."
+        fi
+        if [[ -z "$SDR_PID" && -n "$RESTART_IN" ]]; then
+            if (( RESTART_IN <= 0 )); then
+                RESTART_IN=""
+                start_sdr
+            else
+                RESTART_IN=$((RESTART_IN - 1))
+            fi
         fi
         sleep 1
     done

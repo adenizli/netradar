@@ -207,3 +207,74 @@ class DiagnosticsTest(unittest.TestCase):
             self.assertNotIn("ABC123", body.text)
             self.assertIn('netradar_distinct_icao{source="synthetic",window_seconds="300"} 0', body.text)
             self.assertEqual(body.text.count("# TYPE netradar_distinct_icao gauge"), 1)
+
+
+class RuntimeIdentityTest(unittest.TestCase):
+    """Supervisor status and build identity; standard library only."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "supervisor.json"
+
+    def status(self, **overrides):
+        status = {"schema_version": "1.0", "mode": "service", "state": "backoff", "launcher_pid": 4242,
+                  "sdr_pid": None, "restarts_total": 3, "consecutive_failures": 2, "last_exit_code": 2,
+                  "last_run_seconds": 11, "restart_delay_seconds": 10, "updated_at_unix": 1_764_000_000}
+        status.update(overrides)
+        self.path.write_text(json.dumps(status))
+        return status
+
+    def test_reads_status_written_by_our_launcher(self):
+        from netradar.backend.diagnostics import read_supervisor_status
+        self.status()
+        status = read_supervisor_status(str(self.path), launcher_pid=4242)
+        self.assertEqual(status["state"], "backoff")
+        self.assertEqual(status["restarts_total"], 3)
+        self.assertNotIn("schema_version", status)
+
+    def test_ignores_missing_foreign_or_malformed_status(self):
+        from netradar.backend.diagnostics import read_supervisor_status
+        self.assertIsNone(read_supervisor_status(None))
+        self.assertIsNone(read_supervisor_status(str(self.path)))  # missing
+        self.status()
+        self.assertIsNone(read_supervisor_status(str(self.path), launcher_pid=1))  # left by another launcher
+        for bad in ({"state": "exploded"}, {"mode": "cron"}, {"restarts_total": -1},
+                    {"restarts_total": True}, {"sdr_pid": "12"}):
+            with self.subTest(**bad):
+                self.status(**bad)
+                self.assertIsNone(read_supervisor_status(str(self.path), launcher_pid=4242))
+        self.path.write_text("{not json")
+        self.assertIsNone(read_supervisor_status(str(self.path)))
+        self.path.write_text(" " * 5000)
+        self.assertIsNone(read_supervisor_status(str(self.path)))
+
+    def test_build_info_accepts_only_well_formed_values(self):
+        from netradar.backend.diagnostics import build_info
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        self.assertEqual(build_info({"NETRADAR_BUILD_COMMIT": commit, "NETRADAR_BUILD_REF": "stable",
+                                     "NETRADAR_BUILD_DIRTY": "0"}),
+                         {"commit": commit, "ref": "stable", "dirty": False})
+        self.assertEqual(build_info({"NETRADAR_BUILD_COMMIT": "unknown", "NETRADAR_BUILD_REF": 'x"} 1\nevil',
+                                     "NETRADAR_BUILD_DIRTY": "maybe"}),
+                         {"commit": None, "ref": None, "dirty": None})
+
+    def test_prometheus_exposes_build_and_restarts_without_capture_labels(self):
+        from netradar.backend.diagnostics import Diagnostics, prometheus, read_supervisor_status
+        self.status(state="running", sdr_pid=99, restart_delay_seconds=None)
+        supervisor = read_supervisor_status(str(self.path), launcher_pid=4242)
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        report = Diagnostics(clock=lambda: 10.0).report(
+            None, 0, {"tracked": 0, "evicted": 0},
+            build={"commit": commit, "ref": "stable", "dirty": False}, supervisor=supervisor,
+        )
+        self.assertEqual(report["supervisor"]["state"], "running")
+        text = prometheus(report)
+        self.assertIn(f'netradar_build_info{{commit="{commit}",ref="stable",dirty="0"}} 1', text)
+        self.assertIn('netradar_supervisor_state{state="running"} 1', text)
+        self.assertIn("# TYPE netradar_receiver_restarts_total counter", text)
+        self.assertIn("netradar_receiver_restarts_total 3", text)
+        self.assertIn("netradar_receiver_consecutive_failures 2", text)
+        self.assertIn("netradar_backend_uptime_seconds 0.0", text)

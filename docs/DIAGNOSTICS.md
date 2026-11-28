@@ -39,6 +39,30 @@ be null when unavailable. Acquisition, DSP and decoder counters describe the
 capture, with `source` identifying RF, replay or synthetic input.
 `backend.accepted` and `backend.rejected` count aircraft ingestion HTTP outcomes
 over the backend process lifetime, independently of producer delivery attempts.
+`backend.uptime_seconds` is the backend's monotonic process uptime.
+
+`build` identifies the running revision as exported by the launcher: `commit`
+(full SHA), `ref` (branch, or `detached`) and `dirty` (tracked local edits). Each
+is null when unknown, for example for a backend started by hand.
+
+`supervisor` is null unless the backend was started by `start.sh`. In service
+mode the launcher keeps FastAPI running and restarts a failed SDR pipeline with
+bounded exponential backoff: 5, 10, 20 … seconds, capped at 300 s, and reset
+after a run of at least 300 s. `state` is `running`, `backoff` (waiting
+`restart_delay_seconds` before the next start), `stopped` (`--pi` mode, no
+restart) or `stopping`. `restarts_total` and `consecutive_failures` count since
+the launcher started; `last_exit_code` and `last_run_seconds` describe the last
+pipeline exit. The persistent history is
+`~/.local/state/netradar/receiver-restarts.jsonl` (one JSON line per exit, with
+boot ID, uptime, commit and delay; rotated at 256 KiB). A live pipeline exits
+after 10 s without IQ bytes (`--stall-timeout-seconds`), so a stalled or
+unplugged dongle becomes a restart instead of a silent hang.
+
+`/metrics` adds `netradar_build_info{commit,ref,dirty}`,
+`netradar_backend_uptime_seconds`, `netradar_supervisor_state{state}`,
+`netradar_receiver_restarts_total` and `netradar_receiver_consecutive_failures`.
+The restart counters reset when the unit restarts.
+
 `backend.aircraft_tracked` is the number of aircraft the backend currently holds
 and `backend.aircraft_evicted` counts aircraft forgotten since the backend started,
 either 15 minutes after their last received event or beyond the 4,096-aircraft cap.

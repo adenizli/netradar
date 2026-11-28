@@ -13,7 +13,9 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import ValidationError
 
 from netradar.backend.diagnostic_schema import Telemetry
-from netradar.backend.diagnostics import Diagnostics, MAX_BODY_BYTES, prometheus
+from netradar.backend.diagnostics import (
+    Diagnostics, MAX_BODY_BYTES, build_info, prometheus, read_supervisor_status,
+)
 from netradar.telemetry import process_resources
 
 from netradar.backend.schemas import EventInput
@@ -68,12 +70,22 @@ def create_app(*, service: TrafficService | None = None,
     async def health():
         return {"status": "ok", "schema_version": "1.1"}
 
+    build = build_info()
+
+    def runtime_state():
+        supervisor = read_supervisor_status(
+            os.environ.get("NETRADAR_SUPERVISOR_STATUS"), launcher_pid=os.getppid(),
+        )
+        return process_resources(), supervisor
+
     async def diagnostic_report(request):
-        resources = await asyncio.to_thread(process_resources)
+        resources, supervisor = await asyncio.to_thread(runtime_state)
         traffic = request.app.state.traffic
         traffic.store.expire()
         aircraft = {"tracked": traffic.store.tracked_count, "evicted": traffic.store.evicted_total}
-        return request.app.state.diagnostics.report(resources, traffic.subscriber_count, aircraft)
+        return request.app.state.diagnostics.report(
+            resources, traffic.subscriber_count, aircraft, build=build, supervisor=supervisor,
+        )
 
     @app.get("/api/diagnostics")
     async def diagnostic_snapshot(request: Request, response: Response):

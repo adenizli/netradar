@@ -16,7 +16,8 @@ ExecStart=/bin/bash "@ROOT@/start.sh" --service
 KillMode=mixed
 TimeoutStopSec=30
 SuccessExitStatus=130 143
-# Without a dongle or after a crash, retry every 15 s instead of giving up.
+# The launcher restarts a failed SDR pipeline itself with bounded backoff while FastAPI
+# stays up. systemd restarts the whole unit only if the launcher or FastAPI exits.
 Restart=always
 RestartSec=15
 

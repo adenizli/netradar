@@ -44,7 +44,7 @@ bash scripts/pi_install_service.sh
 
 Bu komut iki systemd *user* servisi kurar ve açılışta başlatır (gerekirse `sudo loginctl enable-linger` için şifre sorar):
 
-- `netradar.service`: RTL-SDR + FastAPI sürekli çalışır. Çökerse veya dongle takılı değilse 15 saniyede bir yeniden dener.
+- `netradar.service`: RTL-SDR + FastAPI sürekli çalışır. Alıcı çökerse, dongle takılı değilse veya IQ 10 saniye kesilirse FastAPI açık kalır ve yalnız alıcı artan bekleme ile (5 s, 10 s, 20 s … en fazla 5 dk) yeniden başlatılır; durum `/api/diagnostics` içindeki `supervisor` alanında görünür. FastAPI çökerse systemd tüm servisi 15 saniye sonra yeniden başlatır.
 - `netradar-update.timer`: 2 dakikada bir GitHub'daki `main`'e bakar. Yeni commit varsa `git pull --ff-only` yapar, `requirements*.txt` değiştiyse bağımlılıkları kurar ve servisi yeniden başlatır. Sadece `docs/`, `frontend/`, `tests/`, `fixtures/` veya `.md` değiştiyse alıcı yeniden başlatılmaz.
 - Yeni sürüm 2 dakika içinde `/healthz`'e cevap vermezse (veya hemen çökerse) **önceki commit'e geri döner** ve o commit'i tekrar denemez. Bir sonraki commit normal şekilde denenir. Güncellemeden önce de sistem sağlıklı değilse (ör. dongle takılı değil) geri dönüş yapılmaz.
 - Pi'de commit edilmemiş değişiklik varsa, Pi başka bir branch'teyse veya `main` ayrışmışsa güncelleme atlanır; hiçbir şey silinmez.
@@ -69,7 +69,7 @@ bash scripts/pi_install_service.sh --uninstall  # eski (sadece start.sh) moda d�
 
 Aynı kurulum komutu (`bash scripts/pi_install_service.sh`, sudo şifresini bir kez sorar) Pi'yi elektrik gidip gelince kendi kendine ayağa kalkacak hale getirir:
 
-- Elektrik geri gelince Pi 4 kendiliğinden açılır. Linger sayesinde alıcı ve otomatik güncelleme kimse giriş yapmadan başlar. Dongle hazır değilse alıcı 15 saniyede bir yeniden dener.
+- Elektrik geri gelince Pi 4 kendiliğinden açılır. Linger sayesinde alıcı ve otomatik güncelleme kimse giriş yapmadan başlar. Dongle hazır değilse alıcı artan aralıklarla (en fazla 5 dakikada bir) yeniden dener; her deneme `~/.local/state/netradar/receiver-restarts.jsonl` dosyasına yazılır.
 - **Donanım watchdog'u**: sistem donarsa Pi ~15 saniye içinde kendiliğinden yeniden başlar (`NETRADAR_NO_WATCHDOG=1` ile atlanır).
 - **Kalıcı journal** (en fazla 100 MB): sistem logları elektrik kesintisinde silinmez.
 - Kurulum sonunda açılış güvenliği kontrol edilir ve raporlanır: `fsck.repair=yes` (kesintiden sonra dosya sistemi onarımı), saat senkronizasyonu, ağ profillerinin otomatik bağlanması. Bunlar otomatik değiştirilmez, eksikse ne yapılacağı yazılır.

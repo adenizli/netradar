@@ -1,4 +1,5 @@
 """Checks for one-command launcher (no SDR or SSH needed)."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -36,7 +37,23 @@ class LauncherTest(unittest.TestCase):
             cwd=ROOT, check=True,
         )
 
-    def test_pi_launcher_stops_children_in_order_and_restarts_after_service_failure(self):
+    def test_supervisor_backoff_is_bounded_and_resets_after_a_healthy_run(self):
+        script = (ROOT / "start.sh").read_text()
+        start = script.index("schedule_restart() {")
+        body = script[start:script.index("\n}\n", start) + 3]
+        runs = "1 1 1 1 1 1 1 1 400 1"  # the 9th run lasted longer than HEALTHY_RUN
+        program = body + f"""
+record_restart() {{ :; }}
+write_supervisor_status() {{ :; }}
+info() {{ :; }}
+RESTART_BASE=5 RESTART_MAX=300 HEALTHY_RUN=300 RESTARTS=0 CONSECUTIVE=0
+for LAST_RUN in {runs}; do schedule_restart; printf '%s ' "$RESTART_IN"; done
+echo "$RESTARTS"
+"""
+        result = subprocess.run(["bash", "-c", program], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.split(), ["5", "10", "20", "40", "80", "160", "300", "300", "5", "10", "10"])
+
+    def test_pi_launcher_stops_children_in_order_and_service_supervises_the_producer(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copy(ROOT / "start.sh", root)
@@ -82,8 +99,10 @@ while True:
     time.sleep(.1)
 ''')
             session = "0123456789abcdef" * 2
+            state_dir = root / "state"
             env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
-                   "NETRADAR_TEST_DIR": directory, "NETRADAR_SESSION_ID": session}
+                   "NETRADAR_TEST_DIR": directory, "NETRADAR_SESSION_ID": session,
+                   "NETRADAR_STATE_DIR": str(state_dir), "NETRADAR_RESTART_BASE_SECONDS": "1"}
             for mode in ("--pi", "--service"):
                 with self.subTest(mode=mode):
                     producer = root / "producer-active"
@@ -102,10 +121,34 @@ while True:
                             launcher.communicate(timeout=3)
                             self.assertEqual((root / "delivery-result").read_text(), "drained")
                         else:
-                            os.kill(int(producer.read_text()), signal.SIGTERM)
-                            _, stderr = launcher.communicate(timeout=3)
-                            self.assertEqual(launcher.returncode, 1)
-                            self.assertIn("servis yeniden deneyecek", stderr)
+                            # The supervisor restarts a crashed producer while FastAPI stays up.
+                            status_file = root / ".netradar-run" / "supervisor.json"
+                            first = int(producer.read_text())
+                            self.assertEqual(json.loads(status_file.read_text())["state"], "running")
+                            os.kill(first, signal.SIGKILL)
+                            deadline = time.monotonic() + 8
+                            while time.monotonic() < deadline:
+                                restarted = producer.read_text() if producer.exists() else ""
+                                if restarted and int(restarted) != first:
+                                    break
+                                time.sleep(.05)
+                            self.assertNotEqual(int(producer.read_text()), first)
+                            self.assertIsNone(launcher.poll())
+                            self.assertTrue((root / "api-active").exists())
+                            status = json.loads(status_file.read_text())
+                            self.assertEqual((status["mode"], status["state"]), ("service", "running"))
+                            self.assertEqual((status["restarts_total"], status["consecutive_failures"]), (1, 1))
+                            self.assertEqual(status["last_exit_code"], 137)
+                            ledger = (state_dir / "receiver-restarts.jsonl").read_text().splitlines()
+                            self.assertEqual(len(ledger), 1)
+                            self.assertEqual(json.loads(ledger[0])["exit_code"], 137)
+                            self.assertEqual(json.loads(ledger[0])["restart_delay_seconds"], 1)
+                            launcher.send_signal(signal.SIGTERM)
+                            stdout, _ = launcher.communicate(timeout=8)
+                            self.assertEqual(launcher.returncode, 143)
+                            self.assertIn("1 s sonra yeniden başlatılacak", stdout)
+                            self.assertEqual((root / "delivery-result").read_text(), "drained")
+                            self.assertEqual(json.loads(status_file.read_text())["state"], "stopping")
                         self.assertFalse((root / "api-active").exists())
                     finally:
                         if launcher.poll() is None:
