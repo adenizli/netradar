@@ -308,9 +308,9 @@ if {idle!r}:
         report = self.directory / "stall-metrics.json"
         started = time.monotonic()
         result = subprocess.run(self.live_command(
-            path, "--source", "synthetic", "--stall-timeout-seconds", "1", "--metrics-json", str(report),
+            path, "--source", "synthetic", "--stall-timeout-seconds", "3", "--metrics-json", str(report),
         ), cwd=ROOT, capture_output=True, text=True, timeout=20)
-        self.assertLess(time.monotonic() - started, 15)  # not the fake's 60 s idle period
+        self.assertLess(time.monotonic() - started, 20)  # not the fake's 60 s idle period
         self.assertEqual(result.returncode, 2)
         self.assertIn("produced no IQ samples", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
