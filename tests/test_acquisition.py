@@ -25,6 +25,8 @@ p.add_argument('--write-size', type=int, default=4096)
 p.add_argument('--delay', type=float, default=0.0)
 p.add_argument('--forever', action='store_true')
 p.add_argument('--fail', action='store_true')
+p.add_argument('--hang', action='store_true')  # keep running with a silent pipe
+p.add_argument('--hang-before-data', action='store_true')
 p.add_argument('--args-out')
 argv = sys.argv[1:]
 split = argv.index('--')
@@ -37,6 +39,9 @@ if opts.fail:
     sys.stderr.write('Found 1 device(s):\nusb_claim_interface error -6\nFailed to open rtlsdr device #0.\n')
     sys.exit(1)
 sys.stderr.write('Found 1 device(s):\nReading samples in async mode...\n')
+sys.stderr.flush()
+if opts.hang_before_data:
+    time.sleep(3600)
 data = open(opts.fixture, 'rb').read()
 out = sys.stdout.buffer
 try:
@@ -48,6 +53,8 @@ try:
                 time.sleep(opts.delay)
         if not opts.forever:
             break
+    if opts.hang:
+        time.sleep(3600)  # like a stalled USB transfer: alive, stdout open, no bytes
 except (BrokenPipeError, OSError):
     pass
 '''
@@ -212,6 +219,39 @@ class StreamTest(unittest.TestCase):
         for kwargs in ({'chunk_samples': 0}, {'max_samples': 0}, {'queue_max_chunks': 0}):
             with self.subTest(**kwargs), self.assertRaises(ValueError):
                 stream_rtlsdr(**kwargs)
+
+    def test_stall_after_data_raises_and_reaps_process(self):
+        stats = StreamStats()
+        started = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "produced no IQ samples for"):
+            list(stream_rtlsdr(rtl_sdr_cmd=self.fake_cmd('--hang'), stats=stats,
+                               stall_timeout_s=0.5))
+        self.assertLess(time.monotonic() - started, 10)
+        # Every complete chunk before the stall reached the consumer; the trailing
+        # partial block arrives only at EOF, after the stream has already failed.
+        self.assertEqual(stats.samples_received, TOTAL_SAMPLES)
+        self.assertEqual(stats.samples_emitted, TOTAL_SAMPLES // 16384 * 16384)
+        self.assertIsNotNone(stats.returncode)  # rtl_sdr was terminated, not orphaned
+        self.assert_no_reader_threads()
+
+    def test_stall_before_first_samples_raises(self):
+        stats = StreamStats()
+        with self.assertRaisesRegex(RuntimeError, "USB stall or dongle disconnected"):
+            list(stream_rtlsdr(rtl_sdr_cmd=self.fake_cmd('--hang-before-data'), stats=stats,
+                               stall_timeout_s=0.5))
+        self.assertEqual(stats.samples_received, 0)
+        self.assertIsNotNone(stats.returncode)
+        self.assert_no_reader_threads()
+
+    def test_stall_timeout_does_not_fire_on_a_steady_stream(self):
+        chunks = list(stream_rtlsdr(rtl_sdr_cmd=self.fake_cmd('--write-size', '4096', '--delay', '0.001'),
+                                    stall_timeout_s=0.5))
+        self.assertEqual(sum(c.sample_count for c in chunks), TOTAL_SAMPLES)
+
+    def test_invalid_stall_timeout(self):
+        for value in (0, -1, float("nan"), float("inf"), "5"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                stream_rtlsdr(stall_timeout_s=value)
 
     def test_close_early_terminates_process(self):
         stats = StreamStats()
