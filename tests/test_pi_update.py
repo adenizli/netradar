@@ -2,10 +2,12 @@
 
 No Raspberry Pi, systemd or network needed: a bare repo stands in for GitHub.
 """
+import json
 import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +29,9 @@ case "$1" in
   is-enabled) [ "$(cat "$FAKE/enabled")" = yes ] ;;
   restart)
     if [ -f "$PI_REPO/BROKEN" ]; then echo fail > "$FAKE/health"; else echo ok > "$FAKE/health"; fi
+    # Receiver-aware fakes: BROKEN takes the API down, NO_IQ only the receiver.
+    if [ -f "$PI_REPO/BROKEN" ]; then echo fail > "$FAKE/backend"; else echo ok > "$FAKE/backend"; fi
+    if [ -f "$PI_REPO/BROKEN" ] || [ -f "$PI_REPO/NO_IQ" ]; then echo fail > "$FAKE/ready"; else echo ok > "$FAKE/ready"; fi
     echo active > "$FAKE/active" ;;
 esac
 """
@@ -35,7 +40,18 @@ FAKE_CURL = """#!/bin/bash
 """
 FAKE_PYTHON = """#!/bin/bash
 echo "$*" >> "$FAKE/pip.log"
+case "$*" in
+  *compileall*|*verify_fixtures*|*netradar.pipeline*) exit "$(cat "$FAKE/validate_rc")" ;;
+esac
 exit "$(cat "$FAKE/pip_rc")"
+"""
+# Stands in for tools/receiver_ready.py via NETRADAR_READY_COMMAND.
+FAKE_READY = """#!/bin/bash
+echo "$*" >> "$FAKE/ready.log"
+case " $* " in
+  *" --backend-only "*) [ "$(cat "$FAKE/backend")" = ok ] ;;
+  *) [ "$(cat "$FAKE/ready")" = ok ] ;;
+esac
 """
 
 
@@ -45,7 +61,9 @@ def _executable(path: Path, content: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-class PiUpdateTest(unittest.TestCase):
+class UpdaterFixture(unittest.TestCase):
+    """A bare 'GitHub' repo, a teammate clone and a Pi clone with fake systemd tools."""
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="netradar-update-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -72,11 +90,16 @@ class PiUpdateTest(unittest.TestCase):
         _executable(bin_dir / "systemctl", FAKE_SYSTEMCTL)
         _executable(bin_dir / "curl", FAKE_CURL)
         _executable(self.pi / ".venv" / "bin" / "python", FAKE_PYTHON)
-        self.set_state(active="active", enabled="yes", health="ok", pip_rc="0")
+        _executable(bin_dir / "fake_ready", FAKE_READY)
+        self.fake_ready = str(bin_dir / "fake_ready")
+        self.set_state(active="active", enabled="yes", health="ok", pip_rc="0", validate_rc="0",
+                       ready="ok", backend="ok")
         self.env.update({
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "FAKE": str(self.fake), "PI_REPO": str(self.pi),
             "NETRADAR_HEALTH_TIMEOUT": "1", "NETRADAR_HEALTH_SETTLE": "0",
+            # These cases exercise the original follow-main behaviour, now an explicit opt-in.
+            "NETRADAR_UPDATE_BRANCH": "main",
         })
 
     # helpers
@@ -118,7 +141,14 @@ class PiUpdateTest(unittest.TestCase):
         log = self.fake / "pip.log"
         return log.read_text() if log.exists() else ""
 
-    # tests
+    def history(self) -> list[dict]:
+        path = self.tmp / ".local/state/netradar/deployments.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+class PiUpdateTest(UpdaterFixture):
+    """Original follow-main behaviour, now an explicit opt-in."""
+
     def test_no_new_commit_does_nothing(self):
         before = self.pi_head()
         result = self.run_update()
@@ -237,9 +267,236 @@ class PiUpdateTest(unittest.TestCase):
         self.assertEqual(self.restarts(), 0)
 
 
+class ProductionPolicyTest(UpdaterFixture):
+    """Stable channel, candidate validation and receiver-aware rollback."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["NETRADAR_READY_COMMAND"] = self.fake_ready
+
+    def promote(self, commit: str):
+        self.git(self.dev, "push", "--quiet", "--force", "origin", f"{commit}:refs/heads/stable")
+
+    def use_stable_channel(self):
+        self.env.pop("NETRADAR_UPDATE_BRANCH")
+        self.promote(self.pi_head())
+        self.git(self.pi, "fetch", "--quiet", "origin", "stable")
+        self.git(self.pi, "checkout", "--quiet", "-b", "stable", "--track", "origin/stable")
+
+    def test_default_channel_does_not_follow_main(self):
+        self.env.pop("NETRADAR_UPDATE_BRANCH")
+        before = self.pi_head()
+        self.write(self.dev, "netradar/app.py", "VERSION = 2\n")
+        self.commit_and_push("experimental main commit")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.pi_head(), before)
+        self.assertIn("'stable' kanalını izliyor", result.stdout)
+        self.assertIn("--channel stable", result.stdout)
+        self.assertEqual(self.restarts(), 0)
+
+    def test_stable_channel_deploys_only_promoted_commits(self):
+        self.use_stable_channel()
+        self.write(self.dev, "netradar/app.py", "VERSION = 2\n")
+        promoted = self.commit_and_push("reviewed")
+        self.write(self.dev, "netradar/app.py", "VERSION = 3\n")
+        self.commit_and_push("not yet promoted")
+        self.promote(promoted)
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.pi_head(), promoted)
+        self.assertIn(f"--expect-commit {promoted}", (self.fake / "ready.log").read_text())
+        self.assertEqual(self.history()[-1]["result"], "deployed")
+        self.assertEqual(self.history()[-1]["channel"], "stable")
+        self.assertEqual(self.history()[-1]["to"], promoted)
+
+    def test_auto_update_can_be_disabled(self):
+        self.env["NETRADAR_AUTO_UPDATE"] = "0"
+        before = self.pi_head()
+        self.write(self.dev, "netradar/app.py", "VERSION = 2\n")
+        self.commit_and_push("runtime change")
+        result = self.run_update()
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertEqual(self.pi_head(), before)
+
+    def test_failed_validation_never_touches_live_checkout(self):
+        before = self.pi_head()
+        self.set_state(validate_rc="1")
+        self.write(self.dev, "netradar/app.py", "VERSION = (\n")
+        bad = self.commit_and_push("does not compile")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.pi_head(), before)
+        self.assertEqual((self.pi / "netradar/app.py").read_text(), "VERSION = 1\n")
+        self.assertIn("doğrulamadan geçmedi", result.stdout)
+        self.assertEqual(self.restarts(), 0)
+        self.assertEqual((self.pi / ".netradar-run/bad-commit").read_text().strip(), bad)
+        self.assertEqual(self.history()[-1]["result"], "validation_failed")
+        self.assertFalse((self.pi / ".netradar-run/candidate").exists())
+        self.assertNotIn("candidate", self.git(self.pi, "worktree", "list"))
+
+    def test_receiver_regression_is_rolled_back_even_though_api_answers(self):
+        old = self.pi_head()
+        self.write(self.dev, "NO_IQ", "the API is fine but no samples arrive\n")
+        bad = self.commit_and_push("receiver regression")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.pi_head(), old)
+        self.assertEqual(self.restarts(), 2)
+        self.assertEqual((self.pi / ".netradar-run/bad-commit").read_text().strip(), bad)
+        self.assertEqual(self.history()[-1]["result"], "rolled_back")
+
+    def test_receiver_already_down_keeps_new_commit_if_api_works(self):
+        self.set_state(ready="fail")  # e.g. dongle unplugged before the update
+        self.write(self.dev, "NO_IQ", "x\n")
+        new = self.commit_and_push("release while the dongle is out")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.pi_head(), new)
+        self.assertIn("geri alınmadı", result.stdout)
+        self.assertEqual(self.history()[-1]["result"], "deployed_receiver_not_ready")
+
+    def test_update_that_rewrites_the_updater_itself_completes_safely(self):
+        # The running updater must finish its own deployment when a commit replaces it.
+        script = self.dev / "scripts" / "pi_update.sh"
+        script.write_text("#!/usr/bin/env bash\n" + "#" * 20000 + "\necho CORRUPTED; exit 42\n")
+        new = self.commit_and_push("rewrite the updater")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("CORRUPTED", result.stdout)
+        self.assertEqual(self.pi_head(), new)
+        self.assertIn("Güncelleme tamam", result.stdout)
+
+    def test_broken_api_is_rolled_back_even_if_receiver_was_down(self):
+        old = self.pi_head()
+        self.set_state(ready="fail")
+        self.write(self.dev, "BROKEN", "x\n")
+        self.commit_and_push("API crashes")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.pi_head(), old)
+        self.assertIn("API", result.stdout)
+
+
+class ChannelSwitchTest(UpdaterFixture):
+    """pi_install_service.sh --channel never changes files under the running service."""
+
+    def setUp(self):
+        super().setUp()
+        self.env.pop("NETRADAR_UPDATE_BRANCH")
+        self.env["NETRADAR_READY_COMMAND"] = self.fake_ready
+        _executable(self.fake / "bin" / "uname", "#!/bin/sh\necho Linux\n")
+        installer = self.pi / "scripts" / "pi_install_service.sh"
+        shutil.copy2(ROOT / "scripts" / "pi_install_service.sh", installer)  # untracked on purpose
+        self.installer = installer
+
+    def channel(self, name):
+        return subprocess.run(["bash", str(self.installer), "--channel", name], cwd=self.pi,
+                              env=self.env, capture_output=True, text=True, timeout=30)
+
+    def env_file(self) -> str:
+        path = self.tmp / ".config" / "netradar.env"
+        return path.read_text() if path.exists() else ""
+
+    def test_missing_channel_is_refused(self):
+        result = self.channel("stable")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("promote_stable.sh", result.stderr)
+        self.assertEqual(self.git(self.pi, "symbolic-ref", "--short", "HEAD"), "main")
+
+    def test_channel_behind_running_commit_is_refused(self):
+        initial = self.pi_head()
+        self.write(self.dev, "netradar/app.py", "VERSION = 2\n")
+        self.commit_and_push("newer")
+        self.git(self.pi, "pull", "--quiet", "--ff-only")
+        self.git(self.dev, "push", "--quiet", "origin", f"{initial}:refs/heads/stable")
+        result = self.channel("stable")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("geri alırdı", result.stderr)
+        self.assertEqual(self.git(self.pi, "symbolic-ref", "--short", "HEAD"), "main")
+
+    def test_switch_to_stable_keeps_files_and_then_follows_promotions(self):
+        running = self.pi_head()
+        self.git(self.dev, "push", "--quiet", "origin", f"{running}:refs/heads/stable")
+        self.write(self.dev, "netradar/app.py", "VERSION = 2\n")
+        promoted = self.commit_and_push("reviewed")
+        self.git(self.dev, "push", "--quiet", "origin", f"{promoted}:refs/heads/stable")
+        result = self.channel("stable")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.pi, "symbolic-ref", "--short", "HEAD"), "stable")
+        self.assertEqual(self.pi_head(), running)  # nothing deployed by the switch itself
+        self.assertEqual((self.pi / "netradar/app.py").read_text(), "VERSION = 1\n")
+        self.assertNotIn("NETRADAR_UPDATE_BRANCH", self.env_file())
+        update = self.run_update()
+        self.assertEqual(update.returncode, 0, update.stdout + update.stderr)
+        self.assertEqual(self.pi_head(), promoted)
+
+    def test_switch_to_main_is_an_explicit_opt_in(self):
+        self.git(self.dev, "push", "--quiet", "origin", "main:refs/heads/main")
+        (self.tmp / ".config").mkdir()
+        (self.tmp / ".config" / "netradar.env").write_text("NETRADAR_GAIN_DB=33.8\nNETRADAR_UPDATE_BRANCH=old\n")
+        result = self.channel("main")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.env_file(), "NETRADAR_GAIN_DB=33.8\nNETRADAR_UPDATE_BRANCH=main\n")
+
+
+class PromoteStableTest(UpdaterFixture):
+    """scripts/promote_stable.sh moves stable forward only, after tests, for main commits."""
+
+    def setUp(self):
+        super().setUp()
+        shutil.copy2(ROOT / "scripts" / "promote_stable.sh", self.dev / "scripts" / "promote_stable.sh")
+        self.write(self.dev, "tests/__init__.py", "")
+        self.write(self.dev, "tests/test_ok.py", "import unittest\nclass T(unittest.TestCase):\n"
+                   "    def test_ok(self):\n        self.assertTrue(True)\n")
+        self.write(self.dev, "tools/verify_fixtures.py", "print('OK')\n")
+        self.base = self.commit_and_push("add tests")
+        venv = self.dev / ".venv" / "bin"
+        venv.mkdir(parents=True)
+        (venv / "python").symlink_to(sys.executable)
+        self.env["NETRADAR_PROMOTE_REMOTE"] = "origin"
+
+    def promote(self, commit, *extra):
+        return subprocess.run(["bash", "scripts/promote_stable.sh", commit, *extra], cwd=self.dev,
+                              env=self.env, capture_output=True, text=True, timeout=60, input="")
+
+    def stable(self):
+        return self.git(self.dev, "ls-remote", "origin", "refs/heads/stable").split("\t")[0]
+
+    def test_promotes_tested_main_commit_with_confirmation(self):
+        result = self.promote(self.base)  # no "e" on stdin: refused
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.stable(), "")
+        result = self.promote(self.base, "--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.stable(), self.base)
+
+    def test_refuses_commit_not_on_main_or_rewinding_stable(self):
+        self.git(self.dev, "checkout", "--quiet", "-b", "feature")
+        self.write(self.dev, "netradar/app.py", "VERSION = 99\n")
+        self.git(self.dev, "commit", "--quiet", "-am", "unreviewed")
+        feature = self.git(self.dev, "rev-parse", "HEAD")
+        result = self.promote(feature, "--yes")
+        self.assertIn("main üzerinde değil", result.stderr)
+        self.git(self.dev, "checkout", "--quiet", "main")
+        self.assertEqual(self.promote(self.base, "--yes").returncode, 0)
+        older = self.git(self.dev, "rev-parse", "HEAD~1")
+        result = self.promote(older, "--yes")
+        self.assertIn("geri sarılmaz", result.stderr)
+        self.assertEqual(self.stable(), self.base)
+
+    def test_failing_tests_block_promotion(self):
+        self.write(self.dev, "tests/test_ok.py", "import unittest\nclass T(unittest.TestCase):\n"
+                   "    def test_bad(self):\n        self.fail('regression')\n")
+        broken = self.commit_and_push("regression")
+        result = self.promote(broken, "--yes")
+        self.assertIn("Testler başarısız", result.stderr)
+        self.assertEqual(self.stable(), "")
+
+
 class DeployFilesTest(unittest.TestCase):
     def test_scripts_parse(self):
-        for script in ("scripts/pi_update.sh", "scripts/pi_install_service.sh"):
+        for script in ("scripts/pi_update.sh", "scripts/pi_install_service.sh", "scripts/promote_stable.sh"):
             subprocess.run(["bash", "-n", script], cwd=ROOT, check=True)
 
     def test_units_point_at_repo_scripts(self):

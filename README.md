@@ -45,9 +45,9 @@ bash scripts/pi_install_service.sh
 Bu komut iki systemd *user* servisi kurar ve açılışta başlatır (gerekirse `sudo loginctl enable-linger` için şifre sorar):
 
 - `netradar.service`: RTL-SDR + FastAPI sürekli çalışır. Alıcı çökerse, dongle takılı değilse veya IQ 10 saniye kesilirse FastAPI açık kalır ve yalnız alıcı artan bekleme ile (5 s, 10 s, 20 s … en fazla 5 dk) yeniden başlatılır; durum `/api/diagnostics` içindeki `supervisor` alanında görünür. FastAPI çökerse systemd tüm servisi 15 saniye sonra yeniden başlatır.
-- `netradar-update.timer`: 2 dakikada bir GitHub'daki `main`'e bakar. Yeni commit varsa `git pull --ff-only` yapar, `requirements*.txt` değiştiyse bağımlılıkları kurar ve servisi yeniden başlatır. Sadece `docs/`, `frontend/`, `tests/`, `fixtures/` veya `.md` değiştiyse alıcı yeniden başlatılmaz.
-- Yeni sürüm 2 dakika içinde `/healthz`'e cevap vermezse (veya hemen çökerse) **önceki commit'e geri döner** ve o commit'i tekrar denemez. Bir sonraki commit normal şekilde denenir. Güncellemeden önce de sistem sağlıklı değilse (ör. dongle takılı değil) geri dönüş yapılmaz.
-- Pi'de commit edilmemiş değişiklik varsa, Pi başka bir branch'teyse veya `main` ayrışmışsa güncelleme atlanır; hiçbir şey silinmez.
+- `netradar-update.timer`: 2 dakikada bir GitHub'daki **`stable`** kanalına bakar (her `main` commit'ine değil). `stable` yalnızca biri incelenmiş bir `main` commit'ini Mac'ten `scripts/promote_stable.sh <commit>` ile yükselttiğinde ilerler. Yeni commit önce ayrı bir git worktree'de doğrulanır (bash sözdizimi, Python derleme, fixture doğrulaması, sentetik IQ pipeline testi); geçmezse canlı kopyaya hiç dokunulmaz. Geçerse `--ff-only` ile alınır, `requirements*.txt` değiştiyse bağımlılıklar kurulur ve servis yeniden başlatılır. Sadece `docs/`, `frontend/`, `tests/`, `fixtures/` veya `.md` değiştiyse alıcı yeniden başlatılmaz.
+- Yeniden başlatmadan sonra yalnız `/healthz` yetmez: `tools/receiver_ready.py` yeni commit'in çalıştığını, RF yakalamanın beklenen örnek hızında aktığını ve uygulama kuyruğunda IQ kaybı olmadığını doğrular. Alıcı (veya en azından API) güncellemeden önce hazırken sonra hazır değilse **önceki commit'e geri döner** ve o commit'i tekrar denemez. Her deneme `~/.local/state/netradar/deployments.jsonl` dosyasına yazılır.
+- Pi'de commit edilmemiş değişiklik varsa, Pi başka bir branch'teyse veya kanal ayrışmışsa güncelleme atlanır; hiçbir şey silinmez. Pi'yi kanala geçirmek için (dosyalara dokunmaz): `bash scripts/pi_install_service.sh --channel stable`. Her `main` commit'ini izlemek bilinçli bir tercihtir: `--channel main`. Otomatik güncellemeyi kapatmak için `~/.config/netradar.env` içine `NETRADAR_AUTO_UPDATE=0`. Ayrıntılar: [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 Servis kuruluyken Mac'te `./start.sh` Pi'deki servise bağlanır, Pi'de ikinci bir alıcı başlatmaz. Ctrl+C sadece Mac tarafını kapatır, Pi çalışmaya devam eder. Servis modunda gain gibi ayarlar Pi'deki `~/.config/netradar.env` dosyasından okunur (ör. `NETRADAR_GAIN_DB=33.8`).
 
@@ -63,7 +63,7 @@ systemctl --user start netradar-update.service  # beklemeden şimdi güncelle
 bash scripts/pi_install_service.sh --uninstall  # eski (sadece start.sh) moda dön
 ```
 
-> Not: `main`'e push edilen her şey birkaç dakika içinde Pi'de çalışır. Bu yüzden `main`'e sadece PR ile ve testler geçtikten sonra merge edin.
+> Not: Pi `main` kanalındaysa `main`'e push edilen her şey birkaç dakika içinde Pi'de çalışır. Üretim istasyonu `stable` kanalında kalmalıdır.
 
 ### Elektrik kesintisinden sonra kendiliğinden açılma ve olay kaydı
 
