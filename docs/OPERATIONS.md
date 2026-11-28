@@ -53,10 +53,40 @@ Persistent history, outside the Git checkout:
 | `~/.local/state/netradar/deployments.jsonl` | updater, one line per attempt | rotated at 256 KiB |
 | `~/netradar-logs/{olaylar.log,events.jsonl,rapor.md}` | station monitor | rotated at 2 MiB |
 | system journal | everything (`journalctl --user -u netradar`) | persistent, capped at 100 MB |
+| `~/netradar-logs/metrics/metrics-YYYYMMDD.jsonl` | station monitor, one snapshot per minute | 14 days (relative to the newest file) and 128 MB, whichever is smaller |
 
 Timestamps are Unix seconds from the Pi clock. The Pi has no RTC, so lines written
 before NTP sync can be wrong. Restart lines also carry `boot_id` and `uptime_seconds`
 to order them within a boot.
+
+## Metrics history
+
+`netradar-monitor.service` keeps a persistent, bounded history so trends survive receiver
+restarts, updates and reboots (`tools/metrics_history.py`, system Python only). Each
+minute it appends one JSON line (`schema: netradar.metrics_snapshot/1`) containing:
+
+- `host`: CPU utilization since the previous snapshot, load, available memory, free disk
+  on the log file system, and SoC temperature;
+- `diagnostics`: receiver state, heartbeat age, `build`, `supervisor`, backend counters
+  (including `aircraft_tracked`/`aircraft_evicted`), producer and backend CPU seconds and
+  RSS, the throttling mask, and for the current capture its ID, source, elapsed time,
+  every cumulative stage counter (acquisition, DSP, decoder, delivery), IQ and delivery
+  queue gauges, distinct-ICAO windows and p50/p95/p99 latencies. It is null when the
+  backend does not answer, which is itself a recorded gap;
+- `aircraft`: aircraft the backend updated since the previous snapshot, with
+  `[lat, lon, altitude_ft]` only when the position itself was updated within the
+  interval. Stale fixes are never recorded as fresh.
+
+Counters are cumulative per `capture_id` and restart at zero with every receiver start.
+Compute rates from consecutive snapshots of the same capture, and sum across captures.
+`at_unix` comes from the Pi clock (see `clock_synced`). `monotonic` and `boot_id` order
+lines within a boot. A snapshot is about 2–5 KB, roughly 3–7 MB per day. Options:
+`--metrics-interval`, `--metrics-max-days`, `--metrics-max-mb`, `--no-metrics`
+(edit the `ExecStart` of the monitor unit).
+
+Live values stay available as Prometheus text at `/metrics` (low cardinality, no ICAO
+labels). To graph them remotely, scrape through the SSH tunnel from a Mac or server running
+Prometheus/Grafana. Nothing heavier than the monitor runs on the Pi itself.
 
 ## Updates
 
