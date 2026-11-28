@@ -13,7 +13,7 @@ import {
 } from "../lib/geo";
 import { positionAgeText, positionStatusText } from "../lib/freshness";
 import { clusterPoints, placeLabels } from "../lib/layout";
-import planeSvg from "../../public/icons/plane.svg?raw";
+import planeSvg from "../icons/plane.svg?raw";
 const planePath = /<path d="([^"]+)"/.exec(planeSvg)![1];
 interface Props {
   contacts: Contact[];
