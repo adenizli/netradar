@@ -10,15 +10,40 @@ installation (`bash scripts/pi_install_service.sh`).
 | --- | --- | --- |
 | `netradar.service` (user, linger) | `start.sh --service` → FastAPI on `127.0.0.1:8000` + SDR supervisor → `netradar.pipeline --rtl-sdr` → `rtl_sdr` | systemd `Restart=always`, 15 s, if the launcher or FastAPI exits. The launcher restarts only the pipeline itself (below). |
 | `netradar-update.timer` (user) | `scripts/pi_update.sh` every 2 min | one-shot |
-| `netradar-monitor.service` (system) | `tools/station_monitor.py` with the system Python: power, shutdown, network, throttling and receiver events | `Restart=always`, 10 s |
+| `netradar-monitor.service` (system, or user fallback) | `tools/station_monitor.py` with the system Python: power, shutdown, network, throttling and receiver events, metrics history | `Restart=always`, 10 s |
 | systemd watchdog drop-in | `RuntimeWatchdogSec=14s` | the SoC watchdog reboots a hung kernel/systemd |
 
-Exactly one process owns the dongle. The launcher refuses to start while another
-launcher session or a backend on port 8000 is alive. The pipeline runs in its own
-process group, and before every restart the supervisor reaps that whole group, so a
-stale `rtl_sdr` never keeps the USB interface. A second `rtl_sdr` fails with
-`usb_claim_interface` instead of sharing the device. Field tools (`gain_sweep`,
-`field_baseline`) need the service stopped first (see Maintenance).
+Exactly one process owns the dongle:
+
+- **Launcher ownership is an exclusive `flock(2)`** on `.netradar-run/launcher.lock`,
+  taken atomically on fd 9 by both `--pi` and `--service`. The file is never unlinked
+  or replaced. The kernel releases the lock however the launcher exits, including
+  SIGKILL. uvicorn, the pipeline and the loop's `sleep` close fd 9, so an orphaned child
+  can never hold it.
+- `.netradar-run/pi/{pid,session}` is metadata for `--stop-pi` and diagnosis, not
+  ownership. A launcher that holds the lock moves leftover metadata to
+  `.netradar-run/pi.stale.<epoch>.<pid>` (five newest kept) and never signals the
+  recorded PID. A live launcher from before the lock existed (its command line is
+  `start.sh --pi|--service`) is respected.
+- A backend already answering on `127.0.0.1:8000` (for example, an orphan in manual
+  mode) blocks start-up.
+- Before every SDR start or supervised restart, the launcher checks `pgrep -x rtl_sdr`.
+  `--pi` refuses; `--service` backs off (exit code 75 in the restart log) until the
+  device is free. The pipeline runs in its own process group, and the supervisor reaps
+  that whole group before every restart.
+
+Field tools (`gain_sweep`, `field_baseline`) need the service stopped first (see
+Maintenance).
+
+### Incident 2026-11-28: PID reuse blocked the receiver
+
+`netradar.service` exited with status 1 on every start. `.netradar-run/pi/pid` from a
+Nov 22 session held PID 1084. After a reboot, that PID belonged to an unrelated uvicorn
+web app (`netradar-web.service`, port 5173). The old launcher only checked `kill -0`,
+saw a live PID and refused forever. Recovery: stop the service, confirm no `rtl_sdr` or
+pipeline runs, move `.netradar-run/pi` aside (`mv .netradar-run/pi
+.netradar-run/pi.stale.$(date +%s)`), start the service. Never kill the recorded PID.
+The flock ownership above makes this recovery automatic.
 
 The station does not depend on the Mac. `./start.sh` on the Mac only opens an SSH
 tunnel and the Vite UI when the service is installed. Closing it, or shutting the Mac
@@ -88,6 +113,32 @@ Live values stay available as Prometheus text at `/metrics` (low cardinality, no
 labels). To graph them remotely, scrape through the SSH tunnel from a Mac or server running
 Prometheus/Grafana. Nothing heavier than the monitor runs on the Pi itself.
 
+## Inspecting the station
+
+Remote access uses the SSH alias `netradar-pi`.
+
+```bash
+ssh netradar-pi 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user status netradar.service netradar-monitor.service netradar-update.timer --no-pager'
+ssh netradar-pi 'journalctl --user-unit netradar.service -n 50 --no-pager'   # receiver logs
+ssh netradar-pi 'journalctl --user-unit netradar-update.service -n 30 --no-pager'
+ssh netradar-pi 'cd netradar && python3 tools/receiver_ready.py --timeout 60 --settle 20'
+ssh netradar-pi 'pgrep -a rtl_sdr; vcgencmd get_throttled; vcgencmd measure_temp'
+```
+
+Raspberry Pi OS keeps the journal in RAM by default. Per-user journal files then do not
+exist and `journalctl --user` reports "No journal files". `--user-unit` reads the
+user units' lines from the system journal (the `netradar` user is in `adm`). The
+persistent, size-capped journal is part of `pi_install_service.sh --system`.
+
+## Installing without sudo
+
+`bash scripts/pi_install_service.sh --user-only` installs the user units and runs the
+station monitor as a user service (`deploy/systemd/netradar-monitor-user.service`). It
+never calls sudo. `bash scripts/pi_install_service.sh --system`, run from a terminal
+because it asks for the password, adds the system monitor (and removes the user one),
+the persistent journal and the hardware watchdog drop-in. The user-level monitor cannot
+observe the very end of a shutdown or early boot as precisely as the system unit.
+
 ## Updates
 
 ### Policy
@@ -122,6 +173,39 @@ Prometheus/Grafana. Nothing heavier than the monitor runs on the Pi itself.
   (`~/.config/netradar.env`), logs, state and field captures (`.netradar-run/`, ignored by
   Git) are outside what `git merge --ff-only` and `git reset --keep` can touch.
 
+### Releasing to production
+
+1. Merge the reviewed PR to `main` (run the full validation locally; the repository
+   has no CI).
+2. On the Mac: `NETRADAR_PROMOTE_REMOTE=netradar bash scripts/promote_stable.sh <merged-commit>`.
+   On a clone where the GitHub remote is the upstream of `main`, the remote is found
+   automatically.
+3. The Pi deploys on its next timer run when `NETRADAR_AUTO_UPDATE` is not `0`.
+   Otherwise deploy deliberately with
+   `NETRADAR_AUTO_UPDATE=1 bash scripts/pi_update.sh` on the Pi.
+
+Dependencies: when `requirements*.txt` changes, the candidate's packages are installed
+into `.netradar-run/venv-candidate`, never into the running `.venv`. Activation renames
+`.venv` to `.netradar-run/venv-previous` and the candidate to `.venv`; rollback renames
+them back.
+
+### Legacy updater migration (one-time)
+
+A Pi still running the pre-stable updater follows `main`. Before merging:
+
+1. Write `NETRADAR_UPDATE_BRANCH=stable` to `~/.config/netradar.env`. The old updater
+   honours this variable and skips, because the checkout is on `main`. Add
+   `NETRADAR_AUTO_UPDATE=0` to also freeze the new updater.
+2. After promotion, point the checkout at the channel without changing files:
+   `git fetch origin && git switch -C stable HEAD && git branch --set-upstream-to=origin/stable`
+   (what `--channel stable` does in the new installer).
+3. Run the *new* updater from the promoted commit, so the first deployment already uses
+   candidate validation and receiver readiness:
+   `git show origin/stable:scripts/pi_update.sh > .netradar-run/pi_update_bootstrap.sh &&
+   NETRADAR_AUTO_UPDATE=1 bash .netradar-run/pi_update_bootstrap.sh`
+4. Install the updated units: `bash scripts/pi_install_service.sh --user-only` (or the
+   full installer with sudo).
+
 ### Procedures
 
 ```bash
@@ -138,9 +222,12 @@ python3 tools/receiver_ready.py --timeout 60 --settle 20
 # Deploy now instead of waiting for the timer
 systemctl --user start netradar-update.service && journalctl --user -u netradar-update -n 30
 
-# Manual rollback to a known-good commit (then mark the bad one so the timer skips it)
+# Manual rollback to a known-good commit (then mark the bad one so the timer skips it).
+# If the bad release changed requirements, also restore the previous environment first:
+#   mv .venv .netradar-run/venv-failed && mv .netradar-run/venv-previous .venv
 git reset --keep <good-commit> && systemctl --user restart netradar.service
 echo <bad-commit> > .netradar-run/bad-commit
+python3 tools/receiver_ready.py --timeout 120 --settle 20
 ```
 
 First migration: once this change reaches a Pi that still follows `main`, the old
@@ -200,6 +287,19 @@ bounds of what the decoder resolved.
 Suggested fault injections (declare each one first): unplug and re-plug the dongle;
 `pkill -9 -f netradar.pipeline`; `pkill -9 -f uvicorn`; `sudo reboot`. A pulled power
 plug cannot be declared in advance. Record it with `soak.sh fault` just before pulling.
+
+## Known limitations
+
+- Restarts never give up, and the backoff caps at 5 minutes, so a re-seated dongle can
+  take up to 5 minutes to be picked up.
+- A live-delivery failure ends the capture and restarts the pipeline (the fail-fast
+  design from #9), so every backend hiccup starts a new capture.
+- Timestamps come from the Pi clock, which has no battery. Lines written before NTP sync
+  can be wrong. Restart lines carry `boot_id` and uptime.
+- Pre-deploy validation runs a short, niced replay on the Pi. Its effect on live IQ has
+  not been measured beyond the readiness gate.
+- No push alerts: events are logged, not sent anywhere.
+- Without `--system`, the journal stays volatile and the watchdog is the OS default.
 
 ## Still to verify on the real station
 
