@@ -553,6 +553,33 @@ class ChannelSwitchTest(UpdaterFixture):
         self.assertEqual(self.env_file(), "NETRADAR_GAIN_DB=33.8\nNETRADAR_UPDATE_BRANCH=main\n")
 
 
+class UserOnlyInstallTest(UpdaterFixture):
+    """--user-only installs everything that needs no sudo, including a user-level monitor."""
+
+    def test_user_only_install_never_calls_sudo(self):
+        bin_dir = self.fake / "bin"
+        _executable(bin_dir / "uname", "#!/bin/sh\necho Linux\n")
+        _executable(bin_dir / "loginctl", "#!/bin/sh\necho yes\n")
+        _executable(bin_dir / "sudo", '#!/bin/sh\necho "$*" >> "$FAKE/sudo.log"\nexit 1\n')
+        installer = self.pi / "scripts" / "pi_install_service.sh"
+        shutil.copy2(ROOT / "scripts" / "pi_install_service.sh", installer)
+        units = self.pi / "deploy" / "systemd"
+        shutil.copytree(ROOT / "deploy" / "systemd", units)
+        result = subprocess.run(["bash", str(installer), "--user-only"], cwd=self.pi, env=self.env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.fake / "sudo.log").exists())
+        user_units = self.tmp / ".config" / "systemd" / "user"
+        monitor = (user_units / "netradar-monitor.service").read_text()
+        self.assertIn(f'"{self.pi}/tools/station_monitor.py" --log-dir "{self.tmp}/netradar-logs"', monitor)
+        self.assertNotIn("@", monitor.split("[Service]")[1])
+        for unit in ("netradar.service", "netradar-update.service", "netradar-update.timer"):
+            self.assertNotIn("@ROOT@", (user_units / unit).read_text())
+        calls = (self.fake / "systemctl.log").read_text()
+        self.assertIn("--user enable netradar-monitor.service", calls)
+        self.assertIn("--system", result.stderr + result.stdout)
+
+
 class PromoteStableTest(UpdaterFixture):
     """scripts/promote_stable.sh moves stable forward only, after tests, for main commits."""
 
