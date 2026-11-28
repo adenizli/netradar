@@ -160,6 +160,47 @@ the channel is `stable`, and stops updating. Promote a commit with
 - **Replace the dongle:** unplug and plug in again. The pipeline stalls or exits, then
   the supervisor retries with backoff. Check `--status` for the restart lines.
 
+## 24-hour soak
+
+The soak runs on the production service with real RF and only reads what the station
+already records. On the Pi:
+
+```bash
+# Optional: freeze the commit for the run (NETRADAR_AUTO_UPDATE=0 in ~/.config/netradar.env)
+bash scripts/soak.sh start                 # requires receiver readiness; records commit, config, host
+bash scripts/soak.sh fault "unplug dongle" # BEFORE each deliberate fault, then perform it
+bash scripts/soak.sh status
+bash scripts/soak.sh report --station-lat <lat> --station-lon <lon>   # any time; PASS only after 24 h
+```
+
+`report.json` and `report.md` land in `~/netradar-logs/soak/<id>/`. Station coordinates are
+passed only at report time and are not stored in the repository. The report contains the
+commit(s) and receiver configuration; availability and telemetry gaps (from snapshot
+spacing, reboots flagged); restarts with exit codes; acquired, emitted and processed
+samples against the expected `elapsed × 2 MS/s`; application drops and DSP gaps;
+preamble, DF17, CRC clean/corrected/rejected, unsupported DF/TC, CPR and delivery
+outcomes; unique and positioned ICAOs; range max/p50/p95 by 30° sector and altitude band;
+hourly CPU, temperature and RSS; throttling flags; deployments; and station events.
+
+| Gate | Rule |
+| --- | --- |
+| `duration` | ≥ 24 h observed (snapshot gaps over 2 min do not count) |
+| `iq_sample_loss` | zero application-queue drops and zero DSP gaps |
+| `unexplained_restarts` | every receiver restart within 10 min after a declared fault |
+| `bounded_memory_storage` | producer and backend RSS growth ≤ 25% (last tenth vs first tenth), ≤ 4,096 tracked aircraft, ≥ 1 GiB free disk |
+| `fault_recovery` | a live receiver state within 10 min of each declared fault (1-minute resolution) |
+| `no_stale_positions_as_fresh`, `regression_tests` | NOT_MEASURED here: enforced by code and unit tests; run the suites for the soaked commit |
+
+The verdict is PASS only when the first five gates pass. Missing time or a missing fault
+injection gives INCOMPLETE, never PASS. Limits: counters after a capture's last snapshot
+(≤ 1 min before a crash) are not observed, but the restart log still records the crash.
+Positions are sampled once per aircraft per minute, so the range figures are lower
+bounds of what the decoder resolved.
+
+Suggested fault injections (declare each one first): unplug and re-plug the dongle;
+`pkill -9 -f netradar.pipeline`; `pkill -9 -f uvicorn`; `sudo reboot`. A pulled power
+plug cannot be declared in advance. Record it with `soak.sh fault` just before pulling.
+
 ## Still to verify on the real station
 
 These are implemented and tested with fakes, but have no real-device evidence yet. Do
