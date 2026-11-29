@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import time
 
-from netradar.metrics import ACQUISITION_LATENCIES, STAGE_COUNTERS, _LATENCY_BOUNDS_NS
+from netradar.metrics import ACQUISITION_LATENCIES, OPTIONAL_STAGES, STAGE_COUNTERS, _LATENCY_BOUNDS_NS
 
 MAX_BODY_BYTES = 64 * 1024
 STALE_SECONDS = 5
@@ -64,7 +64,8 @@ def read_supervisor_status(path, *, launcher_pid=None):
 
 
 def validate_capture(capture):
-    if capture["stages"].keys() != STAGE_COUNTERS.keys():
+    stages = capture["stages"].keys()
+    if not stages <= STAGE_COUNTERS.keys() or STAGE_COUNTERS.keys() - OPTIONAL_STAGES - stages:
         raise ValueError("Invalid stage set")
     if capture["distinct_icao_windows"]["windows_seconds"].keys() != {"60", "300", "900"}:
         raise ValueError("Invalid ICAO windows")
@@ -79,6 +80,15 @@ def validate_capture(capture):
             activity is not None and activity > capture["elapsed_seconds"]
         ):
             raise ValueError("Invalid activity time")
+        if name == "journal" and (
+            counts["enqueued"] + counts["dropped_queue_full"] + counts["dropped_writer_unavailable"]
+            != counts["eligible"]
+            or counts["persisted"] + counts["dropped_write_failed"] + counts["dropped_shutdown"]
+            > counts["enqueued"]
+        ):
+            raise ValueError("Journal accounting does not balance")
+        if stage.get("storage") is not None and name != "journal":
+            raise ValueError("Unexpected storage gauges")
         if counts.get("queue_dropped_samples", 0) > counts.get("complex_samples", 0):
             raise ValueError("Dropped samples exceed acquired samples")
         if counts.get("queue_drop_events", 0) > counts.get("queue_dropped_chunks", 0):
@@ -127,6 +137,8 @@ def capture_progresses(before, after):
             or regressed(before["elapsed_seconds"], after["elapsed_seconds"])
             or regressed(before["capture_head_sample_index"], after["capture_head_sample_index"])
             or before["sample_rate_hz"] is not None and before["sample_rate_hz"] != after["sample_rate_hz"]):
+        return False
+    if before["stages"].keys() != after["stages"].keys():
         return False
     for name, stage in before["stages"].items():
         next_stage = after["stages"][name]
@@ -312,9 +324,16 @@ def prometheus(report):
                 metric(f"{name}_{key}_total", value, "counter", labels)
             for key in ("samples_per_second", "messages_per_second", "transitions_per_second"):
                 metric(f"{name}_{key}", stage["throughput"][key], labels=labels)
-            if name == "delivery" and (queue := stage.get("queue")) is not None:
+            if name in ("delivery", "journal") and (queue := stage.get("queue")) is not None:
                 for key, value in queue.items():
-                    metric(f"delivery_queue_{key}", value, labels=labels)
+                    metric(f"{name}_queue_{key}", value, labels=labels)
+            if name == "journal" and (storage := stage.get("storage")) is not None:
+                metric("journal_disk_bytes", storage["disk_bytes"], labels=labels)
+                metric("journal_segments", storage["segments"], labels=labels)
+                metric("journal_max_bytes", storage["max_bytes"], labels=labels)
+                metric("journal_max_age_seconds", storage["max_age_seconds"], labels=labels)
+                metric("journal_writer_state", 1,
+                       labels=f'{{source="{source}",state="{storage["state"]}"}}')
             for key, latency in _stage_latencies(stage):
                 if latency["status"] != "measured":
                     continue

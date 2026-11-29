@@ -302,6 +302,17 @@ Suggested fault injections (declare each one first): unplug and re-plug the dong
 `pkill -9 -f netradar.pipeline`; `pkill -9 -f uvicorn`; `sudo reboot`. A pulled power
 plug cannot be declared in advance. Record it with `soak.sh fault` just before pulling.
 
+## Validated-frame journal (opt-in, not enabled)
+
+`netradar.pipeline --journal-dir DIR` keeps CRC-validated frames in bounded,
+rotating JSONL segments for later re-decoding ([FRAME_JOURNAL.md](FRAME_JOURNAL.md)).
+The station does not use it: `start.sh`, the units and `netradar.env` pass no
+journal option. Enabling it on the Pi needs a reviewed launcher change, a
+one-hour live acceptance run, and a journal directory outside the checkout,
+for example `~/.local/state/netradar/journal`. The pipeline refuses a
+directory inside the checkout. Journal failures never stop the receiver: they
+show up as `netradar_journal_*` drop counters and `netradar_journal_writer_state`.
+
 ## Known limitations
 
 - Restarts never give up, and the backoff caps at 5 minutes, so a re-seated dongle can

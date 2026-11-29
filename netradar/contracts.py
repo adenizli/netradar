@@ -45,6 +45,60 @@ class ModeSFrame:
             raise ValueError("Hex must be uppercase; sample index nonnegative")
 
 
+VALIDATION_METHODS = ("crc24_clean", "crc24_single_bit_corrected")
+
+
+@dataclass(frozen=True)
+class ValidatedFrame:
+    """A demodulated frame that passed the decoder's CRC/parity acceptance.
+
+    ``frame`` carries the validated bytes with the reception's sample index,
+    source and (only when measured) wall-clock time. ``received_hex`` keeps the
+    bytes as demodulated; it differs from ``frame.hex`` only for a correction,
+    which is never described as a clean reception. ``address_source`` states
+    how the ICAO is known: ``aa_field`` means a DF17 frame announced it in its
+    AA field and the CRC remainder vouches for it. Frames with valid CRC but an
+    unsupported type code are still validated frames.
+    """
+    frame: ModeSFrame
+    received_hex: str
+    df: int
+    icao: str
+    address_source: str
+    type_code: Optional[int]
+    validation: str
+    corrected_bit: Optional[int]
+    capture_id: str
+    sample_rate_hz: int
+
+    def __post_init__(self):
+        if not isinstance(self.frame, ModeSFrame):
+            raise ValueError("Validated frame requires a ModeSFrame")
+        if len(self.received_hex) != len(self.frame.hex) or self.received_hex != self.received_hex.upper():
+            raise ValueError("Received hex must be uppercase and as long as the validated frame")
+        bytes.fromhex(self.received_hex)
+        if type(self.df) is not int or not 0 <= self.df <= 31:
+            raise ValueError("Downlink format must be an integer 0-31")
+        if len(self.icao) != 6 or self.icao != self.icao.upper():
+            raise ValueError("ICAO should be 6 uppercase hex characters")
+        int(self.icao, 16)
+        if self.address_source != "aa_field":
+            raise ValueError("Only AA-field addresses are validated frames")
+        if self.validation not in VALIDATION_METHODS:
+            raise ValueError("Unknown validation method")
+        corrected = self.validation == "crc24_single_bit_corrected"
+        if corrected != (self.corrected_bit is not None):
+            raise ValueError("A corrected bit is required exactly for corrected frames")
+        if corrected and not (type(self.corrected_bit) is int and 0 <= self.corrected_bit < len(self.frame.hex) * 4):
+            raise ValueError("Corrected bit is out of range")
+        if corrected == (self.received_hex == self.frame.hex):
+            raise ValueError("Received and validated bytes differ exactly for corrected frames")
+        if not isinstance(self.capture_id, str) or not self.capture_id:
+            raise ValueError("Capture identity must be a nonempty string")
+        if type(self.sample_rate_hz) is not int or self.sample_rate_hz <= 0:
+            raise ValueError("Sample rate must be a positive integer")
+
+
 @dataclass(frozen=True)
 class DecodedEvent:
     icao: str

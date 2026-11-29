@@ -103,6 +103,54 @@ most recently updated 4,096 ICAOs by default. After eviction, a window that
 could omit an active ICAO sets `lower_bound: true`. No individual ICAO
 addresses appear in the report.
 
+## Frame journal
+
+The `journal` stage is optional. Producers without the validated-frame
+journal ([FRAME_JOURNAL.md](FRAME_JOURNAL.md)) report it as `unavailable` with
+zero counters, and producers that predate it may omit it. The backend accepts
+both forms. With `--journal-dir` the stage is `measured`:
+
+| Counter | Meaning |
+| --- | --- |
+| `eligible` | CRC-validated frames the decoder offered to the journal (clean, corrected, and valid unsupported type codes). |
+| `enqueued` | Frames accepted into the bounded journal queue. |
+| `persisted` | Complete records written to a segment. |
+| `dropped_queue_full` | Rejected at submit: queue full while the writer was healthy. |
+| `dropped_writer_unavailable` | Rejected at submit: queue full while the writer was starting or degraded, or the writer had failed or closed. |
+| `dropped_write_failed` | Enqueued but lost to a storage error or writer exception (unwritten lines of the batch). |
+| `dropped_shutdown` | Still queued, or in a write stuck past the bound, at shutdown. Upper bound: an abandoned write may still complete. |
+| `write_failures` | Failed batch writes or storage opens; each starts a backoff. |
+| `rotations` | Segments closed at the size limit. |
+| `retention_deletions`, `retention_deleted_bytes` | Closed segments removed by the age or byte budget. |
+
+Invariants, checked by the backend on every update:
+`eligible = enqueued + dropped_queue_full + dropped_writer_unavailable` and
+`enqueued = persisted + pending + dropped_write_failed + dropped_shutdown`,
+where `pending = queue depth + the batch being written`. Therefore
+`persisted + dropped_write_failed + dropped_shutdown <= enqueued`. The stage's
+`queue` object reports depth, high water and capacity in records. `latency`
+measures each batch write, including segment open, but not rotation or
+compression. Activity and `messages_per_second` follow `persisted`.
+
+`storage` holds gauges: `state` (`starting`, `healthy`, `degraded`, `failed`,
+`closed`), `disk_bytes` (every file in the journal directory, updated per batch
+and rescanned at maintenance), `segments`, `max_bytes` and `max_age_seconds`.
+
+These counters are per capture, like every stage. A pipeline process journals
+exactly one capture, so they also cover that process's lifetime, and the
+pipeline prints them at exit (`Frame journal: …`). A supervisor restart starts a
+new capture with zeroed counters, while the journal directory keeps the files
+of earlier captures. Use `python -m tools.frame_journal stats` for on-disk
+totals across captures. "RF frames observed" is the decoder's
+`crc_clean + crc_corrected_one_bit`; "journal records saved" is `persisted`.
+
+`/metrics` exports `netradar_journal_<counter>_total{source=…}`,
+`netradar_journal_queue_{depth,high_water,capacity}`, `netradar_journal_disk_bytes`,
+`netradar_journal_segments`, `netradar_journal_max_bytes`,
+`netradar_journal_max_age_seconds`, `netradar_journal_writer_state{state=…} 1`
+and the `netradar_journal_latency_seconds` histogram. No series carries ICAO
+labels.
+
 ## Measure producer CPU and memory on the Pi
 
 With the SDR available for a dedicated benchmark, run alternating metrics-off
