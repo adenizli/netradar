@@ -53,6 +53,14 @@ class Queue(StrictModel):
     capacity: Positive | None
 
 
+class JournalStorage(StrictModel):
+    state: Literal["starting", "healthy", "degraded", "failed", "closed"]
+    disk_bytes: UInt | None
+    segments: UInt | None
+    max_bytes: Positive
+    max_age_seconds: Positive
+
+
 class Stage(StrictModel):
     status: Status
     counters: dict[str, UInt]
@@ -63,6 +71,7 @@ class Stage(StrictModel):
     queue: Queue | None = None
     queue_dwell_latency: Latency | None = None
     consumer_chunk_latency: Latency | None = None
+    storage: JournalStorage | None = None
 
 
 class Window(StrictModel):

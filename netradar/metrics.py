@@ -26,13 +26,22 @@ STAGE_COUNTERS = {
     ),
     "delivery": ("accepted", "rejected", "undelivered", "unconfirmed"),
     "display": ("fresh", "stale", "expired"),
+    "journal": (
+        "eligible", "enqueued", "persisted", "dropped_queue_full", "dropped_writer_unavailable",
+        "dropped_write_failed", "dropped_shutdown", "write_failures", "rotations",
+        "retention_deletions", "retention_deleted_bytes",
+    ),
 }
+# Stages a producer may omit; older producers predate the optional frame journal.
+OPTIONAL_STAGES = frozenset(("journal",))
+JOURNAL_WRITER_STATES = ("starting", "healthy", "degraded", "failed", "closed")
 _ACTIVITY_COUNTERS = {
     "acquisition": ("rf_bytes",),
     "dsp": ("samples",),
     "decoder": ("crc_clean", "crc_corrected_one_bit"),
     "delivery": STAGE_COUNTERS["delivery"],
     "display": STAGE_COUNTERS["display"],
+    "journal": ("persisted",),
 }
 _RATE_COUNTERS = {
     "acquisition": {"samples_per_second": ("complex_samples",)},
@@ -40,6 +49,7 @@ _RATE_COUNTERS = {
     "decoder": {"messages_per_second": ("decoded_events",)},
     "delivery": {"messages_per_second": ("accepted", "rejected")},
     "display": {"transitions_per_second": STAGE_COUNTERS["display"]},
+    "journal": {"messages_per_second": ("persisted",)},
 }
 ACQUISITION_LATENCIES = ("queue_dwell_latency", "consumer_chunk_latency")
 _WINDOW_SECONDS = (60, 300, 900)
@@ -123,8 +133,9 @@ class FunnelMetrics:
         self._capture_head: int | None = None
         self._queues = {
             stage: {"depth": None, "high_water": None, "capacity": None}
-            for stage in ("acquisition", "delivery")
+            for stage in ("acquisition", "delivery", "journal")
         }
+        self._journal_storage: dict | None = None
         self._icao_capacity = icao_capacity
         self._last_icao_sample: OrderedDict[str, int] = OrderedDict()
         self._last_evicted_sample = -1
@@ -145,6 +156,25 @@ class FunnelMetrics:
             queue = self._queues[stage]
             queue.update(depth=depth, capacity=capacity,
                          high_water=max(queue["high_water"] or 0, depth))
+
+    def observe_journal_storage(self, *, state: str, disk_bytes: int | None, segments: int | None,
+                                max_bytes: int, max_age_seconds: int) -> None:
+        """Replace the frame journal's storage and writer-health gauges."""
+        if state not in JOURNAL_WRITER_STATES:
+            raise ValueError("Unknown journal writer state")
+        for value in (disk_bytes, segments):
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError("Journal storage gauges must be nonnegative integers")
+        if type(max_bytes) is not int or max_bytes <= 0 or type(max_age_seconds) is not int or max_age_seconds <= 0:
+            raise ValueError("Journal budget must be positive integers")
+        with self._lock:
+            if self._finished_ns is not None:
+                raise RuntimeError("Cannot record metrics for a finished capture")
+            self._measured.add("journal")
+            self._journal_storage = {
+                "state": state, "disk_bytes": disk_bytes, "segments": segments,
+                "max_bytes": max_bytes, "max_age_seconds": max_age_seconds,
+            }
 
     def begin_latency(self, stage: str) -> int | None:
         """Time the first and every 32nd operation per stage using a monotonic clock."""
@@ -259,8 +289,11 @@ class FunnelMetrics:
                     ),
                 }
             stages["acquisition"]["queue"] = self._queues["acquisition"].copy()
-            if self._queues["delivery"]["capacity"] is not None:
-                stages["delivery"]["queue"] = self._queues["delivery"].copy()
+            for name in ("delivery", "journal"):
+                if self._queues[name]["capacity"] is not None:
+                    stages[name]["queue"] = self._queues[name].copy()
+            if self._journal_storage is not None:
+                stages["journal"]["storage"] = self._journal_storage.copy()
             if self._queues["acquisition"]["capacity"] is not None:
                 stages["acquisition"].update({
                     name: histogram.snapshot() for name, histogram in self._acquisition_latencies.items()
