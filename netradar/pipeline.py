@@ -5,10 +5,13 @@ import json
 import logging
 import math
 from pathlib import Path
+import os
 import signal
+import subprocess
 import sys
 from tempfile import NamedTemporaryFile
 from threading import Event, Thread
+from uuid import uuid4
 
 from netradar.backend.state import AircraftStore
 from netradar.contracts import DecodedEvent, ModeSFrame
@@ -17,6 +20,7 @@ from netradar.metrics import FunnelMetrics
 
 
 log = logging.getLogger(__name__)
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class _MetricsFile:
@@ -119,6 +123,27 @@ def _positive_seconds(value: str) -> float:
     return seconds
 
 
+def _decoder_revision() -> dict:
+    """The build that decodes, for journal reproducibility; never guessed."""
+    commit = os.environ.get("NETRADAR_BUILD_COMMIT")
+    if commit and commit != "unknown":
+        dirty = {"1": True, "0": False}.get(os.environ.get("NETRADAR_BUILD_DIRTY", ""))
+        return {"commit": commit, "dirty": dirty, "source": "launcher_environment"}
+    try:
+        commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True,
+                                text=True, timeout=2, check=True).stdout.strip()
+        status = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"],
+                                capture_output=True, text=True, timeout=2, check=True).stdout
+        return {"commit": commit, "dirty": bool(status.strip()), "source": "git"}
+    except (OSError, subprocess.SubprocessError):
+        return {"commit": None, "dirty": None, "source": "unavailable"}
+
+
+def _inside(path: Path, directory: Path) -> bool:
+    path, directory = path.resolve(), directory.resolve()
+    return path == directory or directory in path.parents
+
+
 def _read_frames(stream, source_if_missing: str | None):
     for line in stream:
         if line.strip():
@@ -159,7 +184,44 @@ def main() -> None:
                         help="Refresh the report at this interval while running")
     parser.add_argument("--diagnostics", action="store_true",
                         help="Send producer heartbeat and loss-funnel metrics to the backend")
+    journal_options = parser.add_argument_group(
+        "validated-frame journal (opt-in; see docs/FRAME_JOURNAL.md)")
+    journal_options.add_argument(
+        "--journal-dir", type=Path,
+        help="Append CRC-validated frames to bounded JSONL segments in this directory, outside "
+             "the checkout (suggested: ${XDG_STATE_HOME:-~/.local/state}/netradar/journal)")
+    journal_options.add_argument("--journal-max-bytes", type=_positive_count, default=200 * 1024 * 1024,
+                                 help="Byte budget for every file in the journal directory")
+    journal_options.add_argument("--journal-max-age-hours", type=_positive_seconds, default=24.0,
+                                 help="Delete closed segments older than this")
+    journal_options.add_argument("--journal-segment-bytes", type=_positive_count, default=8 * 1024 * 1024,
+                                 help="Rotate the active segment at this size (at most a quarter of the budget)")
+    journal_options.add_argument("--journal-queue-records", type=_positive_count, default=4096,
+                                 help="Bounded in-memory queue; overflow drops and counts records")
+    journal_options.add_argument("--journal-drain-timeout-seconds", type=_positive_seconds, default=5.0)
+    journal_options.add_argument("--journal-no-compress", action="store_true",
+                                 help="Keep closed segments as plain JSONL instead of gzip")
     args = parser.parse_args()
+    journal_config = None
+    if args.journal_dir is not None:
+        if _inside(args.journal_dir, ROOT):
+            parser.error("--journal-dir must be outside the NetRadar checkout so deployments cannot remove it")
+        from netradar.journal import JournalConfig
+        try:
+            journal_config = JournalConfig(
+                args.journal_dir, max_bytes=args.journal_max_bytes,
+                max_age_seconds=max(1, round(args.journal_max_age_hours * 3600)),
+                segment_bytes=args.journal_segment_bytes, queue_records=args.journal_queue_records,
+                drain_timeout_seconds=args.journal_drain_timeout_seconds,
+                compress=not args.journal_no_compress,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif any(getattr(args, name) != parser.get_default(name) for name in (
+        "journal_max_bytes", "journal_max_age_hours", "journal_segment_bytes",
+        "journal_queue_records", "journal_drain_timeout_seconds", "journal_no_compress",
+    )):
+        parser.error("journal options require --journal-dir")
     if args.capture_start_unix_ms is not None and not (args.iq or args.rtl_sdr):
         parser.error("--capture-start-unix-ms applies only to --iq or --rtl-sdr")
     if args.max_samples is not None and not args.rtl_sdr:
@@ -183,7 +245,7 @@ def main() -> None:
         parser.error("--fixture has source synthetic")
 
     frames = chunks = stream = stats = None
-    metrics = metrics_file = telemetry = delivery = None
+    metrics = metrics_file = telemetry = delivery = journal = None
     interrupted = False
     previous_sigint = None
     run_status = "failed"
@@ -306,7 +368,25 @@ def main() -> None:
             else:
                 print(json.dumps(update, ensure_ascii=False, allow_nan=False), flush=True)
 
-        decoder = ADSBDecoder(sample_rate_hz=sample_rate, capture_id=args.capture_id, metrics=metrics)
+        capture_id = metrics.capture_id if metrics is not None else args.capture_id
+        if journal_config is not None:
+            from netradar.journal import FrameJournal
+            capture_id = capture_id or uuid4().hex
+            receiver_config = {
+                "input": "rtl_sdr" if args.rtl_sdr else "iq_file" if args.iq else
+                         "fixture" if args.fixture else "frames_jsonl",
+                "sample_rate_hz": sample_rate,
+            }
+            if args.rtl_sdr or args.iq:
+                from netradar.dsp.ppm import MAX_TIED_BITS
+                receiver_config.update(center_frequency_hz=args.center_frequency_hz or 1_090_000_000,
+                                       chunk_samples=args.chunk_samples, dsp={"max_tied_bits": MAX_TIED_BITS})
+            if args.rtl_sdr:
+                receiver_config.update(gain_db=args.gain_db, ppm=args.ppm, device_index=args.device_index)
+            journal = FrameJournal(journal_config, capture_id=capture_id, receiver_config=receiver_config,
+                                   decoder_revision=_decoder_revision(), metrics=metrics)
+        decoder = ADSBDecoder(sample_rate_hz=sample_rate, capture_id=capture_id, metrics=metrics,
+                              validated_sink=journal.submit if journal is not None else None)
         if delivery is not None:
             for frame in frames:
                 for event in decoder.decode(frame):
@@ -334,6 +414,14 @@ def main() -> None:
         if stats is not None and stats.pid is not None:
             print(f"RTL-SDR: received={stats.samples_received} emitted={stats.samples_emitted} "
                   f"dropped={stats.dropped_samples} exit={stats.returncode}", file=sys.stderr)
+        if journal is not None:
+            # Journal failures are counted and reported, never fatal to the receiver.
+            summary = journal.close()
+            print("Frame journal: " + " ".join(
+                f"{key}={summary[key]}" for key in (
+                    "state", "eligible", "persisted", "dropped_queue_full", "dropped_writer_unavailable",
+                    "dropped_write_failed", "dropped_shutdown", "write_failures", "queue_high_water",
+                )), file=sys.stderr)
         delivery_error = None
         if delivery is not None:
             try:
