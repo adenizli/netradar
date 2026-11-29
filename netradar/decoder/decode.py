@@ -1,10 +1,11 @@
 """Ahmet + Ahmet Eren: implement Mode S / ADS-B protocol processing."""
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 import math
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from netradar.contracts import ModeSFrame, DecodedEvent
+from netradar.contracts import ModeSFrame, DecodedEvent, ValidatedFrame
 
 if TYPE_CHECKING:
     from netradar.metrics import FunnelMetrics
@@ -262,9 +263,16 @@ class ADSBDecoder:
     """Decode one capture at a fixed sample rate; reset before a new capture."""
 
     def __init__(self, *, sample_rate_hz: int = 2_000_000, capture_id: str | None = None,
-                 metrics: "FunnelMetrics | None" = None):
+                 metrics: "FunnelMetrics | None" = None,
+                 validated_sink: Callable[[ValidatedFrame], None] | None = None):
+        """``validated_sink`` receives every CRC-accepted frame, including valid
+        unsupported type codes, before type-code dispatch. It runs on the
+        decoding thread and must return quickly without raising."""
         if sample_rate_hz <= 0:
             raise ValueError("Sample rate must be positive")
+        if validated_sink is not None and not callable(validated_sink):
+            raise ValueError("Validated-frame sink must be callable")
+        self._validated_sink = validated_sink
 
         if capture_id is not None and (not isinstance(capture_id, str) or not capture_id):
             raise ValueError("Capture identity must be a nonempty string")
@@ -398,6 +406,7 @@ class ADSBDecoder:
             return []
 
         extra_metadata = None
+        received_hex = frame.hex
         syndrome = crc24(bytes.fromhex(frame.hex))
         if syndrome != 0:
             corrected = self._correct_single_bit(frame, syndrome)
@@ -421,6 +430,14 @@ class ADSBDecoder:
             observation.icao = header.icao
         self._latest_sample_index = max(self._latest_sample_index, frame.sample_index)
         self._expire_cpr_frames()
+        if self._validated_sink is not None:
+            self._validated_sink(ValidatedFrame(
+                frame=frame, received_hex=received_hex, df=header.df, icao=header.icao,
+                address_source="aa_field", type_code=header.type_code,
+                validation="crc24_single_bit_corrected" if syndrome else "crc24_clean",
+                corrected_bit=SINGLE_BIT_SYNDROMES[syndrome] if syndrome else None,
+                capture_id=self.capture_id, sample_rate_hz=self._sample_rate_hz,
+            ))
 
         if header.type_code in (1, 2, 3, 4):
             if counters is not None:

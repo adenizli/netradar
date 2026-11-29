@@ -73,6 +73,36 @@ objects lazily. An explicitly measured sample-zero timestamp is translated as
 `observed_at_unix_ms` remains null. `source` must distinguish synthetic tests,
 file replay and actual RF. The detector does not read fixture metadata/offsets.
 
+## B2. Decoder -> validated-frame consumers
+
+`netradar.contracts.ValidatedFrame` is the decoder's statement that one
+demodulated frame passed CRC acceptance. `ADSBDecoder(validated_sink=...)`
+calls the sink for every accepted frame **before** type-code dispatch, so a
+CRC-valid DF17 frame with a type code the decoder cannot yet decode is still
+delivered. Rejected candidates (CRC-invalid noise, two-bit errors, a single-bit
+error of an aircraft not recently heard clean, other downlink formats) never
+reach the sink and are never associated with an ICAO.
+
+```python
+ValidatedFrame(
+    frame=ModeSFrame(...),            # validated bytes + reception sample index, source, time
+    received_hex="8D40621D58C382DE90C8AC2863A7",  # as demodulated
+    df=17, icao="40621D", address_source="aa_field", type_code=11,
+    validation="crc24_single_bit_corrected",      # or "crc24_clean"
+    corrected_bit=60,                 # null exactly for clean frames
+    capture_id="...", sample_rate_hz=2_000_000,
+)
+```
+
+`received_hex` equals `frame.hex` exactly for `crc24_clean`; a corrected frame
+always keeps both byte strings and is never labeled clean. The sink runs on the
+decoding thread and must return quickly without raising: the frame journal
+(#23) enqueues it, the differential benchmark (#14) records it. The sink is
+optional and does not change emitted `DecodedEvent`s. The DSP can report one
+RF burst at adjacent sample offsets; each such report is a separate validated
+frame here, and consumers that count receptions must collapse identical bytes
+whose starts are less than one frame (240 samples at 2 MS/s) apart.
+
 ## C. Decoder -> Backend
 
 `netradar.contracts.DecodedEvent`
