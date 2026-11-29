@@ -188,6 +188,8 @@ For stage counters, sampled latency and ICAO windows, enable
 `--metrics-json /tmp/netradar-rf.json`. See the [loss-funnel report](docs/METRICS.md).
 Field measurements: [real-air baseline](docs/FIELD_BASELINE.md), and
 [RF audit, A/B comparison and gain/PPM sweep](docs/RF_CALIBRATION.md).
+Offline comparison with a pinned reference decoder on identical IQ bytes:
+[differential benchmark](docs/DIFFERENTIAL_BENCHMARK.md).
 
 ## Desktop radar interface
 
