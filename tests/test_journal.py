@@ -493,5 +493,20 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("quarter", result.stderr)
 
 
+    def test_overhead_load_generator_frames_are_journaled_exactly(self):
+        sys.path.insert(0, str(ROOT))
+        from tools.journal_overhead import generate
+        with TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "load.cu8"
+            meta = generate(capture, 0.25, 400, seed=5)
+            journal_dir = Path(tmp) / "journal"
+            result = self.run_pipeline("--iq", str(capture), "--journal-dir", str(journal_dir))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            records = [r for r in iter_records(journal_dir) if r["kind"] == "frame"]
+            self.assertEqual(meta["kind"], "synthetic_baseband_iq")
+            self.assertEqual(len(records), meta["frames"]["valid"])
+            self.assertTrue({28, 29, 31} & {r["tc"] for r in records})
+            self.assertEqual({r["source"] for r in records}, {"synthetic"})
+
 if __name__ == "__main__":
     unittest.main()

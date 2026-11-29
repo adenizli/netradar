@@ -121,6 +121,24 @@ class JournalConfig:
                 raise ValueError(f"Journal {name} must be positive and finite")
 
 
+COPY_BLOCK_BYTES = 256 * 1024
+
+
+def _complete_length(handle) -> int:
+    """Length of the file up to and including its last newline."""
+    size = os.fstat(handle.fileno()).st_size
+    position = size
+    while position > 0:
+        start = max(0, position - COPY_BLOCK_BYTES)
+        handle.seek(start)
+        block = handle.read(position - start)
+        newline = block.rfind(b"\n")
+        if newline >= 0:
+            return start + newline + 1
+        position = start
+    return 0
+
+
 def _segment_files(directory: Path) -> list[Path]:
     """Our segment files, oldest creation first (by name: time, pid, sequence)."""
     try:
@@ -530,14 +548,21 @@ class FrameJournal:
         target = path.with_name(path.name + ".gz")
         temporary = path.with_name(target.name + TMP_SUFFIX)
         try:
-            data = path.read_bytes()
-            end = data.rfind(b"\n") + 1
-            self.recovered_partial_bytes += len(data) - end
-            with open(temporary, "wb") as raw:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=6, mtime=0) as packed:
-                    packed.write(data[:end])
-                raw.flush()
-                os.fsync(raw.fileno())
+            with open(path, "rb") as source:
+                end = _complete_length(source)
+                self.recovered_partial_bytes += os.fstat(source.fileno()).st_size - end
+                source.seek(0)
+                with open(temporary, "wb") as raw:
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=6, mtime=0) as packed:
+                        remaining = end
+                        while remaining:  # Stream: memory stays bounded by the copy block.
+                            block = source.read(min(COPY_BLOCK_BYTES, remaining))
+                            if not block:
+                                break
+                            packed.write(block)
+                            remaining -= len(block)
+                    raw.flush()
+                    os.fsync(raw.fileno())
             os.utime(temporary, ns=(os.stat(path).st_atime_ns, os.stat(path).st_mtime_ns))
             os.replace(temporary, target)
             path.unlink()
